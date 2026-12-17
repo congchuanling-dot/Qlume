@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -21,7 +20,6 @@ struct AiConfig {
 struct AppConfig {
     OnebotConfig onebot;
     AiConfig ai;
-    std::int64_t owner_qq = 0;
     int debounce_ms = 2000;
     int debounce_max_ms = 7000;
     int split_chars = 1800;

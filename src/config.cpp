@@ -35,7 +35,6 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.ai.api_base = j.at("ai").at("api_base").get<std::string>();
         cfg.ai.api_key_env = j.at("ai").at("api_key_env").get<std::string>();
         cfg.ai.model = j.at("ai").at("model").get<std::string>();
-        cfg.owner_qq = j.value("owner_qq", std::int64_t{0});
         cfg.debounce_ms = j.value("debounce_ms", 2000);
         cfg.debounce_max_ms = j.value("debounce_max_ms", 7000);
         cfg.split_chars = j.value("split_chars", 1800);

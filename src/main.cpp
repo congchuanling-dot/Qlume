@@ -1,6 +1,13 @@
+#include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
 
+#include "ai.hpp"
+#include "bot.hpp"
 #include "config.hpp"
+#include "onebot.hpp"
+#include "onebot_client.hpp"
 
 int main(int argc, char* argv[]) {
     const bool check_only = argc > 1 && std::string{argv[1]} == "--check";
@@ -21,6 +28,48 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    std::cout << "Qlume 配置加载成功，模型=" << cfg->ai.model << '\n';
+    // AI 密钥从环境变量读取，不写死在配置里
+    const char* key_env = std::getenv(cfg->ai.api_key_env.c_str());
+    if (key_env == nullptr || key_env[0] == '\0') {
+        std::cerr << "未设置环境变量 " << cfg->ai.api_key_env << '\n';
+        return 1;
+    }
+
+    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model);
+    qlume::OnebotClient client(cfg->onebot.ws_url, cfg->onebot.access_token);
+    qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms);
+
+    // 防抖到期后的处理：调 AI → 分片 → 发送
+    bot.set_merge_callback([&](const qlume::SessionKey& key, const std::string& text) {
+        const bool is_group = (key.type == qlume::MessageType::kGroup);
+
+        std::vector<qlume::ChatMessage> messages;
+        messages.push_back({"system", "你是一个友好的 QQ 聊天助手，回答简洁、自然。"});
+        messages.push_back({"user", text});
+
+        const auto reply = ai.chat(messages);
+        if (!reply || reply->empty()) {
+            return;
+        }
+        for (const auto& part : qlume::BotEngine::split_reply(*reply, cfg->split_chars)) {
+            if (is_group) {
+                client.send_group_msg(key.peer_id, part);
+            } else {
+                client.send_private_msg(key.peer_id, part);
+            }
+        }
+    });
+
+    // 收到消息 → 解析 → 交给业务引擎
+    client.set_message_callback([&](const std::string& json_text) {
+        auto msg = qlume::parse_message_event(json_text);
+        if (msg) {
+            bot.on_message(*msg);
+        }
+    });
+
+    std::cout << "Qlume 启动，连接 " << cfg->onebot.ws_url << " ...\n";
+    client.run();   // 阻塞运行，直到 stop()
+    bot.stop();
     return 0;
 }

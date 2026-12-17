@@ -8,7 +8,6 @@
     "api_key_env": "DEEPSEEK_API_KEY",
     "model": "deepseek-chat"
   },
-  "owner_qq": 0,
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,
   "split_chars": 1800

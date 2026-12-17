@@ -464,7 +464,6 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -O2 -Isrc -Ithird_party src\main.cpp src
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace qlume {
 
