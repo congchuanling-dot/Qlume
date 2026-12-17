@@ -40,17 +40,24 @@ int main(int argc, char* argv[]) {
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms);
 
     // 防抖到期后的处理：调 AI → 分片 → 发送
+    //todo：这个text，后续可能会有图片或者url，语音视频等，功能待补充
     bot.set_merge_callback([&](const qlume::SessionKey& key, const std::string& text) {
         const bool is_group = (key.type == qlume::MessageType::kGroup);
-
+        //todo：上下文问题待解决
         std::vector<qlume::ChatMessage> messages;
+        //todo：role改成枚举类型
+        //todo：系统提示词需要包括人格等各种东西
         messages.push_back({"system", "你是一个友好的 QQ 聊天助手，回答简洁、自然。"});
         messages.push_back({"user", text});
-
+        
+        //todo：ai模型的reply需要校验敏感词等的情况
+        //todo：要求ai可以回复表情包兄弟
+        //todo：要求ai可以回复语音？
         const auto reply = ai.chat(messages);
         if (!reply || reply->empty()) {
             return;
         }
+        //todo:分片太粗糙，让ai自己分片
         for (const auto& part : qlume::BotEngine::split_reply(*reply, cfg->split_chars)) {
             if (is_group) {
                 client.send_group_msg(key.peer_id, part);
