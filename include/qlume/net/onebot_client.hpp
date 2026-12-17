@@ -8,7 +8,7 @@
 #include <string>
 #include <thread>
 
-#include "winhttp_util.hpp"
+#include "qlume/net/winhttp_util.hpp"
 
 namespace qlume {
 

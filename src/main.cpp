@@ -3,11 +3,11 @@
 #include <string>
 #include <vector>
 
-#include "ai.hpp"
-#include "bot.hpp"
-#include "config.hpp"
-#include "onebot.hpp"
-#include "onebot_client.hpp"
+#include "qlume/config.hpp"
+#include "qlume/core/bot.hpp"
+#include "qlume/core/onebot.hpp"
+#include "qlume/net/ai.hpp"
+#include "qlume/net/onebot_client.hpp"
 
 int main(int argc, char* argv[]) {
     const bool check_only = argc > 1 && std::string{argv[1]} == "--check";

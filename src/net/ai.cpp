@@ -1,11 +1,11 @@
-#include "ai.hpp"
+#include "qlume/net/ai.hpp"
 
 #include <string>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 
-#include "winhttp_util.hpp"
+#include "qlume/net/winhttp_util.hpp"
 
 namespace qlume {
 

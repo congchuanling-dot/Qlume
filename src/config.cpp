@@ -1,4 +1,4 @@
-#include "config.hpp"
+#include "qlume/config.hpp"
 
 #include <fstream>
 #include <sstream>

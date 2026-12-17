@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "onebot.hpp"
+#include "qlume/core/onebot.hpp"
 
 namespace qlume {
 

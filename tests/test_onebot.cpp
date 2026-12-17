@@ -1,7 +1,7 @@
 #include <cassert>
 #include <string>
 
-#include "onebot.hpp"
+#include "qlume/core/onebot.hpp"
 
 int main() {
     using qlume::MessageType;

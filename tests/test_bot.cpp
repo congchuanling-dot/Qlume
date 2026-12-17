@@ -1,7 +1,7 @@
 #include <cassert>
 #include <string>
 
-#include "bot.hpp"
+#include "qlume/core/bot.hpp"
 
 int main() {
     using qlume::IncomingMessage;

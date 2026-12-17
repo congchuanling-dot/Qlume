@@ -11,26 +11,26 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable(qlume
     src/main.cpp
     src/config.cpp
-    src/onebot.cpp
-    src/onebot_client.cpp
-    src/ai.cpp
-    src/bot.cpp
+    src/core/onebot.cpp
+    src/core/bot.cpp
+    src/net/onebot_client.cpp
+    src/net/ai.cpp
 )
 
 add_executable(test_onebot
     tests/test_onebot.cpp
-    src/onebot.cpp
+    src/core/onebot.cpp
 )
 
 add_executable(test_bot
     tests/test_bot.cpp
-    src/bot.cpp
+    src/core/bot.cpp
 )
 
 foreach(target qlume test_onebot test_bot)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 endforeach()
 

@@ -1,4 +1,4 @@
-#include "bot.hpp"
+#include "qlume/core/bot.hpp"
 
 namespace qlume {
 
