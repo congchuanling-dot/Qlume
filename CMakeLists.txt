@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable(qlume
     src/main.cpp
     src/config.cpp
+    src/persona.cpp
     src/core/onebot.cpp
     src/core/bot.cpp
     src/core/memory.cpp
@@ -31,6 +32,7 @@ add_executable(test_bot
 add_executable(test_memory
     tests/test_memory.cpp
     src/core/memory.cpp
+    src/net/ai.cpp
 )
 
 foreach(target qlume test_onebot test_bot test_memory)
@@ -41,6 +43,7 @@ foreach(target qlume test_onebot test_bot test_memory)
 endforeach()
 
 target_link_libraries(qlume PRIVATE winhttp)
+target_link_libraries(test_memory PRIVATE winhttp)
 
 # 语言服务默认从源文件目录向上找 compile_commands.json，复制一份到项目根目录
 add_custom_target(compile_commands ALL
