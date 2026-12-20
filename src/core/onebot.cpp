@@ -1,5 +1,7 @@
 #include "qlume/core/onebot.hpp"
 
+#include <cctype>
+
 #include <nlohmann/json.hpp>
 
 namespace qlume {
@@ -16,13 +18,11 @@ std::int64_t parse_i64(const std::string& s) {
     }
 }
 
-// 返回一个 UTF-8 字符占用的字节数（1~4），避免从多字节字符中间切断
-int utf8_char_len(unsigned char c) {
-    if ((c & 0x80u) == 0) return 1;
-    if ((c & 0xE0u) == 0xC0u) return 2;
-    if ((c & 0xF0u) == 0xE0u) return 3;
-    if ((c & 0xF8u) == 0xF0u) return 4;
-    return 1;  // 非法序列按单字节兜底
+// 把 JSON 里可能是字符串或数字的值安全转成 int64（OneBot 中 QQ 号常为字符串）
+std::int64_t json_i64(const nlohmann::json& v) {
+    if (v.is_string()) return parse_i64(v.get<std::string>());
+    if (v.is_number_integer()) return v.get<std::int64_t>();
+    return 0;
 }
 
 // 判断 text[pos] 是否是可断句标点的起点，返回其占用字节数（0 表示不是）
@@ -130,11 +130,13 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
     msg.peer_id = j.value("group_id", j.value("user_id", std::int64_t{0}));
     msg.sender_id = j.value("user_id", std::int64_t{0});
     msg.self_id = j.value("self_id", std::int64_t{0});
+    msg.message_id = j.value("message_id", std::int64_t{0});
 
     const auto& sender = j.value("sender", nlohmann::json::object());
     std::string name = sender.value("card", "");
     if (name.empty()) name = sender.value("nickname", "");
     msg.sender_name = std::move(name);
+    msg.sender_role = sender.value("role", "");
 
     // 遍历段数组：保留原始段 + 拼接纯文本 + 判定 @ / 回复
     for (const auto& seg : j.value("message", nlohmann::json::array())) {
@@ -151,14 +153,16 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
         } else if (type == "image") {
             s.type = SegmentType::kImage;
             s.url = seg.at("data").value("url", "");
-            if (s.url.empty()) s.url = seg.at("data").value("file", "");
+            s.file = seg.at("data").value("file", "");
         } else if (type == "face") {
             s.type = SegmentType::kFace;
             s.text = seg.at("data").value("id", "");
         } else if (type == "reply") {
             s.type = SegmentType::kReply;
-            s.target_id = seg.at("data").value("user_id", std::int64_t{0});
-            s.message_id = parse_i64(seg.at("data").value("id", ""));
+            const auto& data = seg.at("data");
+            s.target_id = json_i64(data.value("user_id", nlohmann::json()));
+            s.message_id = json_i64(data.value("id", nlohmann::json()));
+            msg.quoted_message_id = s.message_id;
             if (s.target_id == msg.self_id) msg.reply_to_bot = true;
         } else {
             s.type = SegmentType::kUnknown;
@@ -169,11 +173,13 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
 }
 
 std::vector<std::string> image_urls_of(const IncomingMessage& msg) {
-    std::vector<std::string> urls;
+    std::vector<std::string> refs;
     for (const auto& seg : msg.segments) {
-        if (seg.type == SegmentType::kImage && !seg.url.empty()) urls.push_back(seg.url);
+        if (seg.type != SegmentType::kImage) continue;
+        if (!seg.url.empty()) refs.push_back(seg.url);           // 优先 url（SnowLuma 直接给下载地址）
+        else if (!seg.file.empty()) refs.push_back(seg.file);    // 退化 file（走 get_image）
     }
-    return urls;
+    return refs;
 }
 
 std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit) {
@@ -218,6 +224,58 @@ std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int 
     }
     flush();
     return messages;
+}
+
+namespace {
+
+std::string trim_reply(const std::string& s) {
+    const auto is_trim = [](char c) {
+        return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '`' || c == '"' ||
+               c == '\'';
+    };
+    std::size_t b = 0;
+    std::size_t e = s.size();
+    while (b < e && is_trim(s[b])) ++b;
+    while (e > b && is_trim(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+std::string to_lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+}  // namespace
+
+bool is_noreply(const std::string& reply) {
+    const std::string t = to_lower(trim_reply(reply));
+    return t == "[[noreply]]" || t == "[[no_reply]]";
+}
+
+std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    const std::string marker = "[[split]]";
+    while (true) {
+        const std::size_t pos = reply.find(marker, start);
+        const std::string seg = (pos == std::string::npos) ? reply.substr(start)
+                                                           : reply.substr(start, pos - start);
+        const std::string t = trim_reply(seg);
+        if (!t.empty()) parts.push_back(t);
+        if (pos == std::string::npos) break;
+        start = pos + marker.size();
+    }
+    if (parts.empty()) return parts;
+    if (max_bubbles > 0 && static_cast<int>(parts.size()) > max_bubbles) {
+        std::string tail;
+        for (std::size_t i = static_cast<std::size_t>(max_bubbles - 1); i < parts.size(); ++i) {
+            tail += parts[i];
+            tail += '\n';
+        }
+        parts.resize(static_cast<std::size_t>(max_bubbles - 1));
+        parts.push_back(trim_reply(tail));
+    }
+    return parts;
 }
 
 }  // namespace qlume

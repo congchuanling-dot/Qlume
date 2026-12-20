@@ -34,7 +34,8 @@ struct ChatMessage {
 // 调用 OpenAI 兼容 Chat Completions 接口的客户端
 class AiClient {
 public:
-    AiClient(std::string api_base, std::string api_key, std::string model);
+    AiClient(std::string api_base, std::string api_key, std::string model,
+             bool enable_web_search = false);
 
     // 发送多轮对话，返回助手回复文本；失败返回 nullopt
     std::optional<std::string> chat(const std::vector<ChatMessage>& messages) const;
@@ -45,13 +46,11 @@ public:
         const std::vector<ChatMessage>& messages,
         const std::function<void(const std::string&)>& on_delta = {}) const;
 
-    // 下载图片（http/https url 或本地文件路径）并转成 base64 data URL；失败返回 nullopt
-    std::optional<std::string> fetch_image_data_url(const std::string& url) const;
-
 private:
     std::string api_base_;
     std::string api_key_;
     std::string model_;
+    bool enable_web_search_;
 };
 
 }  // namespace qlume

@@ -34,15 +34,23 @@ struct SessionKeyHash {
     }
 };
 
+// 防抖合并后投递给上层的任务信息（也是 MergeCallback 的参数）
+struct MergedMessage {
+    SessionKey key;
+    std::int64_t sender_id = 0;           // 最后一次触发者 QQ（群聊时按"人"维护长期记忆）
+    std::string sender_name;              // 最后一次触发者昵称
+    std::string sender_role;              // 最后一次触发者群内身份 owner/admin/member
+    std::int64_t message_id = 0;          // 最后一条触发消息 id（群聊引用回复用）
+    std::int64_t quoted_message_id = 0;   // 最后一条触发消息引用（回复）的原消息 id
+    std::string text;                     // 合并后的纯文本
+    std::vector<std::string> image_urls;  // 消息直接携带的图片地址
+};
+
 // 业务引擎：触发判定、防抖合并、Worker 池调度、每会话串行
 class BotEngine {
 public:
     // 防抖到期后，把合并好的消息交给上层处理（在 Worker 线程中执行）
-    // sender_id 为最后一次触发消息的发送者 QQ（群聊时用于按"人"维护长期记忆）
-    // image_urls 为合并期间收到的图片地址（多模态输入）
-    using MergeCallback = std::function<void(const SessionKey&, std::int64_t sender_id,
-                                             const std::string& text,
-                                             const std::vector<std::string>& image_urls)>;
+    using MergeCallback = std::function<void(const MergedMessage&)>;
 
     BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2);
     ~BotEngine();
@@ -66,15 +74,13 @@ private:
     struct Pending {
         std::string text;
         std::int64_t sender_id = 0;
+        std::string sender_name;
+        std::string sender_role;
+        std::int64_t message_id = 0;
+        std::int64_t quoted_message_id = 0;
         std::vector<std::string> image_urls;
         std::chrono::steady_clock::time_point first_at;
         std::chrono::steady_clock::time_point last_at;
-    };
-    struct Task {
-        SessionKey key;
-        std::int64_t sender_id = 0;
-        std::string text;
-        std::vector<std::string> image_urls;
     };
 
     void scheduler_loop();
@@ -83,12 +89,12 @@ private:
     int debounce_ms_;
     int debounce_max_ms_;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;      // mutable：供 const 方法加锁
     std::condition_variable cv_;       // 调度线程等待
     std::condition_variable work_cv_;  // Worker 等待任务
 
     std::unordered_map<SessionKey, Pending, SessionKeyHash> pending_;  // 防抖缓冲
-    std::deque<Task> queue_;           // 待执行的合并任务
+    std::deque<MergedMessage> queue_;    // 待执行的合并任务
     std::unordered_set<SessionKey, SessionKeyHash> busy_;  // 正在处理的会话
 
     std::thread scheduler_;

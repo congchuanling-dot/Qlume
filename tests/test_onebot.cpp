@@ -67,6 +67,18 @@ int main() {
         assert(m->text == "看这个");
     }
 
+    // ---- message_id 解析（引用回复用） ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"user_id":987654,"self_id":3414206421,"message_id":999,
+            "message":[{"type":"text","data":{"text":"hi"}}]
+        })";
+        const auto m = qlume::parse_message_event(json);
+        assert(m.has_value());
+        assert(m->message_id == 999);
+    }
+
     // ---- build_reply：回复文本 → 段数组 + 分片 ----
     {
         // 纯文本短回复：单条单 text 段
@@ -89,6 +101,40 @@ int main() {
         const auto msgs = qlume::build_reply(long_text, 30);
         assert(msgs.size() > 1);
         for (const auto& m : msgs) assert(!m.empty());
+    }
+
+    // ---- is_noreply / split_bubbles ----
+    {
+        assert(qlume::is_noreply("[[noreply]]"));
+        assert(qlume::is_noreply("  [[noreply]] \n"));
+        assert(qlume::is_noreply("[[NO_REPLY]]"));
+        assert(!qlume::is_noreply("你好 [[noreply]]"));
+        assert(!qlume::is_noreply(""));
+    }
+    {
+        const auto b = qlume::split_bubbles("a [[split]] b [[split]] c", 6);
+        assert(b.size() == 3 && b[0] == "a" && b[1] == "b" && b[2] == "c");
+        const auto capped = qlume::split_bubbles("a [[split]] b [[split]] c", 2);
+        assert(capped.size() == 2 && capped[0] == "a");
+    }
+
+    // ---- sender.role 与 reply 引用消息 id 解析 ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"user_id":987654,"self_id":3414206421,"message_id":100,
+            "sender":{"role":"owner","card":"群主"},
+            "message":[
+                {"type":"reply","data":{"id":"55","user_id":"111"}},
+                {"type":"text","data":{"text":"评价一下群主"}}
+            ]
+        })";
+        const auto m = qlume::parse_message_event(json);
+        assert(m.has_value());
+        assert(m->sender_role == "owner");
+        assert(m->sender_name == "群主");
+        assert(m->quoted_message_id == 55);
+        assert(m->reply_to_bot == false);   // 引用的不是机器人
     }
 
     return 0;

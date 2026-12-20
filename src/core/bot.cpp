@@ -47,7 +47,11 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     }
     p.text += msg.text;
     p.image_urls.insert(p.image_urls.end(), urls.begin(), urls.end());
-    p.sender_id = msg.sender_id;   // 记录最后一次触发者，供上层按"人"维护记忆
+    p.sender_id = msg.sender_id;                 // 记录最后一次触发者，供上层按"人"维护记忆
+    p.sender_name = msg.sender_name;
+    p.sender_role = msg.sender_role;
+    p.message_id = msg.message_id;               // 最后一条触发消息 id，供群聊引用回复
+    p.quoted_message_id = msg.quoted_message_id; // 被引用原消息 id，供取被引用内容
     p.last_at = now;
     cv_.notify_one();
 }
@@ -73,12 +77,14 @@ void BotEngine::scheduler_loop() {
 
     while (running_) {
         // 1. 收集已到期且未在处理中的会话
-        std::vector<Task> due;
+        std::vector<MergedMessage> due;
         const auto now = std::chrono::steady_clock::now();
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (busy_.count(it->first) == 0 && deadline_of(it->second) <= now) {
-                due.push_back({it->first, it->second.sender_id, it->second.text,
-                               it->second.image_urls});
+                due.push_back(MergedMessage{it->first, it->second.sender_id,
+                                            it->second.sender_name, it->second.sender_role,
+                                            it->second.message_id, it->second.quoted_message_id,
+                                            it->second.text, it->second.image_urls});
                 busy_.insert(it->first);
                 it = pending_.erase(it);
             } else {
@@ -115,12 +121,12 @@ void BotEngine::worker_loop() {
         work_cv_.wait(lock, [this] { return !running_ || !queue_.empty(); });
         if (!running_ && queue_.empty()) break;
 
-        Task task = std::move(queue_.front());
+        MergedMessage task = std::move(queue_.front());
         queue_.pop_front();
 
         lock.unlock();
         try {
-            if (on_merge_) on_merge_(task.key, task.sender_id, task.text, task.image_urls);
+            if (on_merge_) on_merge_(task);
         } catch (...) {
             // 保持 Worker 存活，避免一条异常消息拖垮整个池
         }

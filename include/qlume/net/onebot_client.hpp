@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,7 +22,8 @@ public:
     // 收到一条文本消息（JSON 字符串）时的回调
     using MessageCallback = std::function<void(const std::string&)>;
 
-    OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms = 45000);
+    OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms = 45000,
+                 std::string http_url = {}, std::string http_access_token = {});
     ~OnebotClient();
 
     OnebotClient(const OnebotClient&) = delete;
@@ -33,12 +35,23 @@ public:
     void run();
     void stop();
 
-    void send_private_msg(std::int64_t user_id, const std::string& text);
-    void send_group_msg(std::int64_t group_id, const std::string& text);
-    // 发送消息段数组（支持 text / face 等），message 用 OneBot 段数组形式
+    // 发送消息段数组（支持 text / face / reply 等），message 用 OneBot 段数组形式
     void send_private_msg(std::int64_t user_id, const std::vector<ReplySegment>& segments);
     void send_group_msg(std::int64_t group_id, const std::vector<ReplySegment>& segments);
     void send_raw(const std::string& text);
+
+    // 下载图片（file 为 image 段的 file 标识或 url）并转成 base64 data URL；失败返回 nullopt
+    std::optional<std::string> fetch_image_data_url(const std::string& file) const;
+
+    // 拉取被引用（回复）消息中的图片并转 base64 data URL；message_id 为被引用消息 id
+    std::vector<std::string> fetch_quoted_images(std::int64_t message_id) const;
+
+    // 拉取群主/管理员身份摘要（如 "群主：X\n管理员：Y、Z"）；失败返回空字符串
+    std::string fetch_group_roles(std::int64_t group_id) const;
+
+    // 拉取群聊最近消息（@ 触发时注入上下文），返回 "发送者(身份): 内容" 多行文本，过滤 self_id
+    std::string fetch_group_history(std::int64_t group_id, int count,
+                                    std::int64_t self_id) const;
 
 private:
     bool connect_ws();
@@ -50,6 +63,8 @@ private:
     MessageCallback on_message_;
     std::string ws_url_;
     std::string access_token_;
+    std::string http_url_;
+    std::string http_access_token_;
     int heartbeat_timeout_ms_;
 
     WinHandle session_;

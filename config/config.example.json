@@ -1,12 +1,15 @@
 {
   "onebot": {
     "ws_url": "ws://127.0.0.1:3001/",
-    "access_token": "请填入 SnowLuma 的 ws accessToken"
+    "access_token": "请填入 SnowLuma 的 ws accessToken",
+    "http_url": "http://127.0.0.1:3000",
+    "http_access_token": "请填入 SnowLuma 的 HTTP accessToken（下载图片用）"
   },
   "ai": {
     "api_base": "https://ark.cn-beijing.volces.com/api/v3",
     "api_key_env": "ARK_API_KEY",
-    "model": "doubao-seed-2-1-lite-260915"
+    "model": "doubao-seed-2-1-lite-260915",
+    "enable_web_search": true
   },
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,
@@ -14,6 +17,7 @@
   "worker_threads": 2,
   "heartbeat_timeout_ms": 45000,
   "max_history": 20,
+  "group_context_limit": 50,
   "persona_path": "config/persona.md",
   "data_dir": "data"
 }

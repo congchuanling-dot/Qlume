@@ -353,9 +353,14 @@ void MemoryManager::save() const {
 std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const SessionKey& key,
                                                      const std::string& persona,
                                                      const std::string& text,
-                                                     const std::vector<std::string>& image_urls) {
+                                                     const std::vector<std::string>& image_urls,
+                                                     const std::string& group_context) {
     std::vector<ChatMessage> messages;
     messages.push_back({Role::kSystem, persona});
+
+    if (!group_context.empty()) {
+        messages.push_back({Role::kSystem, "群聊信息：\n" + group_context});
+    }
 
     const auto facts = retrieve(user_id, text, 5);
     if (!facts.empty()) {

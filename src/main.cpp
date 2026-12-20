@@ -46,44 +46,77 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model);
+    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model, cfg->ai.enable_web_search);
     qlume::OnebotClient client(cfg->onebot.ws_url, cfg->onebot.access_token,
-                               cfg->heartbeat_timeout_ms);
+                               cfg->heartbeat_timeout_ms,
+                               cfg->onebot.http_url, cfg->onebot.http_access_token);
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads);
     qlume::MemoryManager memory(cfg->data_dir, cfg->max_history);
     qlume::Persona persona;
+    std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
 
-    bot.set_merge_callback([&](const qlume::SessionKey& key, std::int64_t sender_id,
-                               const std::string& text,
-                               const std::vector<std::string>& image_urls) {
-        const bool is_group = (key.type == qlume::MessageType::kGroup);
-        const std::int64_t user_id = is_group ? sender_id : key.peer_id;
+    bot.set_merge_callback([&](const qlume::MergedMessage& msg) {
+        const bool is_group = (msg.key.type == qlume::MessageType::kGroup);
+        const std::int64_t user_id = is_group ? msg.sender_id : msg.key.peer_id;
 
-        // 下载图片并转 base64 data URL（多模态输入）
+        // 图片多模态：消息直接携带的 + 引用（回复）消息里的，统一下载转 base64 data URL
         std::vector<std::string> data_urls;
-        for (const auto& u : image_urls) {
-            if (auto d = ai.fetch_image_data_url(u)) data_urls.push_back(*d);
+        for (const auto& u : msg.image_urls) {
+            if (auto d = client.fetch_image_data_url(u)) data_urls.push_back(*d);
+        }
+        for (const auto& u : client.fetch_quoted_images(msg.quoted_message_id)) {
+            data_urls.push_back(u);
         }
 
-        const auto messages =
-            memory.build_prompt(user_id, key, persona.get(cfg->persona_path), text, data_urls);
+        // 群上下文：群主/管理员身份 + 最近消息（带身份标注）+ 当前提问者身份
+        std::string gctx;
+        if (is_group) {
+            gctx += client.fetch_group_roles(msg.key.peer_id);
+            gctx += client.fetch_group_history(msg.key.peer_id, cfg->group_context_limit, self_id);
+            if (!msg.sender_name.empty()) {
+                gctx += "当前提问者：" + msg.sender_name;
+                if (msg.sender_role == "owner") gctx += "（群主）";
+                else if (msg.sender_role == "admin") gctx += "（管理员）";
+                gctx += "\n";
+            }
+        }
+
+        const auto messages = memory.build_prompt(user_id, msg.key, persona.get(cfg->persona_path),
+                                                  msg.text, data_urls, gctx);
         // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
         const auto reply = ai.chat_stream(messages);
         if (!reply || reply->empty()) return;
 
-        const std::string mem_text = text.empty() ? "[图片]" : text;
-        memory.record_and_consolidate(ai, key, user_id, mem_text, *reply);
+        // 静默：AI 明确请求不回（[[noreply]]）
+        if (qlume::is_noreply(*reply)) return;
+
+        const std::string mem_text = msg.text.empty() ? "[图片]" : msg.text;
+        memory.record_and_consolidate(ai, msg.key, user_id, mem_text, *reply);
         memory.save();
 
-        for (const auto& segs : qlume::build_reply(*reply, cfg->split_chars)) {
-            if (is_group) client.send_group_msg(key.peer_id, segs);
-            else client.send_private_msg(key.peer_id, segs);
+        // 多气泡 [[split]] + 表情/分片 + 群聊引用回复
+        bool first_msg = true;
+        for (const auto& bubble : qlume::split_bubbles(*reply, 6)) {
+            const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
+            for (const auto& segs : reply_msgs) {
+                auto parts = segs;
+                if (is_group && first_msg && msg.message_id > 0) {
+                    parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
+                                                 std::to_string(msg.message_id)});
+                }
+                first_msg = false;
+                if (is_group) client.send_group_msg(msg.key.peer_id, parts);
+                else client.send_private_msg(msg.key.peer_id, parts);
+            }
         }
     });
 
     client.set_message_callback([&](const std::string& json_text) {
         auto msg = qlume::parse_message_event(json_text);
-        if (msg) bot.on_message(*msg);
+        if (msg) {
+            self_id = msg->self_id;
+            bot.on_message(*msg);
+        }
     });
 
     SetConsoleCtrlHandler(ctrl_handler, TRUE);

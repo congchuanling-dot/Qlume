@@ -45,11 +45,138 @@ long long now_ms() {
         .count();
 }
 
+// 用 WinHttpCrackUrl 解析 http/https URL
+struct HttpUrl {
+    std::wstring host;
+    INTERNET_PORT port = 0;
+    std::wstring path;
+};
+
+bool parse_http_url(const std::string& url, HttpUrl& out) {
+    URL_COMPONENTS comp;
+    ZeroMemory(&comp, sizeof(comp));
+    comp.dwStructSize = sizeof(comp);
+    comp.dwHostNameLength = static_cast<DWORD>(-1);
+    comp.dwUrlPathLength = static_cast<DWORD>(-1);
+    comp.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+    const std::wstring w = to_wide(url);
+    if (!WinHttpCrackUrl(w.c_str(), 0, 0, &comp)) return false;
+    out.host.assign(comp.lpszHostName, comp.dwHostNameLength);
+    out.path.assign(comp.lpszUrlPath, comp.dwUrlPathLength);
+    if (comp.lpszExtraInfo != nullptr && comp.dwExtraInfoLength > 0) {
+        out.path.append(comp.lpszExtraInfo, comp.dwExtraInfoLength);
+    }
+    out.port = comp.nPort;
+    if (out.port == 0) {
+        out.port = (comp.nScheme == INTERNET_SCHEME_HTTPS) ? INTERNET_DEFAULT_HTTPS_PORT
+                                                           : INTERNET_DEFAULT_HTTP_PORT;
+    }
+    return true;
+}
+
+// WinHTTP GET 下载 url，返回原始字节；失败返回 nullopt
+std::optional<std::string> http_get_bytes(const std::string& url) {
+    HttpUrl parts;
+    if (!parse_http_url(url, parts)) return std::nullopt;
+    const bool is_https = (url.rfind("https://", 0) == 0);
+
+    WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return std::nullopt;
+
+    // 启用 TLS 1.1/1.2（腾讯 CDN 可能要求）
+    const DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
+                            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS,
+                     const_cast<DWORD*>(&protocols), sizeof(protocols));
+
+    WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
+    if (!connect) return std::nullopt;
+    WinHandle request(WinHttpOpenRequest(connect.get(), L"GET", parts.path.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         is_https ? WINHTTP_FLAG_SECURE : 0));
+    if (!request) return std::nullopt;
+
+    // 忽略证书链错误（腾讯多媒体 CDN 证书链 WinHttp 可能不信任）
+    const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                            SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS,
+                     const_cast<DWORD*>(&sec_flags), sizeof(sec_flags));
+
+    // 腾讯等下载地址需要 User-Agent
+    WinHttpAddRequestHeaders(request.get(), L"User-Agent: qlume/0.1\r\n",
+                             static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
+
+    BOOL ok = WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = WinHttpReceiveResponse(request.get(), nullptr);
+    if (!ok) {
+        std::cerr << "[image] 请求失败 err=" << GetLastError() << "\n";
+        return std::nullopt;
+    }
+
+    std::string out;
+    char buf[8192];
+    DWORD bytes_read = 0;
+    while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+        out.append(buf, bytes_read);
+    }
+    if (out.empty()) return std::nullopt;
+    return out;
+}
+
+// WinHTTP POST JSON（带 Authorization），返回响应体；失败返回 nullopt
+std::optional<std::string> http_post_json(const std::string& url, const std::string& body,
+                                          const std::string& token) {
+    HttpUrl parts;
+    if (!parse_http_url(url, parts)) return std::nullopt;
+    const bool is_https = (url.rfind("https://", 0) == 0);
+
+    WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return std::nullopt;
+    WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
+    if (!connect) return std::nullopt;
+    WinHandle request(WinHttpOpenRequest(connect.get(), L"POST", parts.path.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         is_https ? WINHTTP_FLAG_SECURE : 0));
+    if (!request) return std::nullopt;
+
+    std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n";
+    if (!token.empty()) headers += L"Authorization: Bearer " + to_wide(token) + L"\r\n";
+
+    BOOL ok = WinHttpAddRequestHeaders(request.get(), headers.c_str(), static_cast<DWORD>(-1L),
+                                       WINHTTP_ADDREQ_FLAG_ADD);
+    if (ok) {
+        ok = WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                const_cast<char*>(body.c_str()),
+                                static_cast<DWORD>(body.size()),
+                                static_cast<DWORD>(body.size()), 0);
+    }
+    if (ok) ok = WinHttpReceiveResponse(request.get(), nullptr);
+
+    std::string out;
+    if (ok) {
+        char buf[4096];
+        DWORD bytes_read = 0;
+        while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+            out.append(buf, bytes_read);
+        }
+    }
+    if (!ok || out.empty()) return std::nullopt;
+    return out;
+}
+
 }  // namespace
 
-OnebotClient::OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms)
+OnebotClient::OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms,
+                           std::string http_url, std::string http_access_token)
     : ws_url_(std::move(ws_url)),
       access_token_(std::move(access_token)),
+      http_url_(std::move(http_url)),
+      http_access_token_(std::move(http_access_token)),
       heartbeat_timeout_ms_(heartbeat_timeout_ms) {}
 
 OnebotClient::~OnebotClient() {
@@ -203,30 +330,16 @@ nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
     for (const auto& s : segments) {
         if (s.kind == ReplySegment::Kind::kText) {
             arr.push_back({{"type", "text"}, {"data", {{"text", s.data}}}});
-        } else {
+        } else if (s.kind == ReplySegment::Kind::kFace) {
             arr.push_back({{"type", "face"}, {"data", {{"id", s.data}}}});
+        } else {
+            arr.push_back({{"type", "reply"}, {"data", {{"id", s.data}}}});
         }
     }
     return arr;
 }
 
 }  // namespace
-
-void OnebotClient::send_private_msg(std::int64_t user_id, const std::string& text) {
-    nlohmann::json j;
-    j["action"] = "send_private_msg";
-    j["params"]["user_id"] = user_id;
-    j["params"]["message"] = text;
-    send_raw(j.dump());
-}
-
-void OnebotClient::send_group_msg(std::int64_t group_id, const std::string& text) {
-    nlohmann::json j;
-    j["action"] = "send_group_msg";
-    j["params"]["group_id"] = group_id;
-    j["params"]["message"] = text;
-    send_raw(j.dump());
-}
 
 void OnebotClient::send_private_msg(std::int64_t user_id,
                                     const std::vector<ReplySegment>& segments) {
@@ -251,6 +364,148 @@ void OnebotClient::send_raw(const std::string& text) {
     if (!websocket_) return;
     WinHttpWebSocketSend(websocket_.get(), WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
                          const_cast<char*>(text.data()), static_cast<DWORD>(text.size()));
+}
+
+std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string& file) const {
+    std::string download_url;
+    if (file.rfind("http://", 0) == 0 || file.rfind("https://", 0) == 0) {
+        download_url = file;   // 直接给了 url
+    } else {
+        // 走 OneBot HTTP API get_image 解析出可下载 url
+        if (http_url_.empty()) {
+            std::cerr << "[image] http_url 未配置\n";
+            return std::nullopt;
+        }
+        nlohmann::json req;
+        req["file"] = file;
+        const auto resp = http_post_json(http_url_ + "/get_image", req.dump(), http_access_token_);
+        if (!resp) {
+            std::cerr << "[image] get_image 失败\n";
+            return std::nullopt;
+        }
+        try {
+            const auto j = nlohmann::json::parse(*resp);
+            download_url = j.at("data").at("url").get<std::string>();
+        } catch (const nlohmann::json::exception&) {
+            std::cerr << "[image] get_image 响应解析失败: " << *resp << "\n";
+            return std::nullopt;
+        }
+    }
+    if (download_url.empty()) return std::nullopt;
+
+    const auto bytes = http_get_bytes(download_url);
+    if (!bytes || bytes->empty()) {
+        std::cerr << "[image] 下载失败: " << download_url << "\n";
+        return std::nullopt;
+    }
+
+    std::string mime = "image/jpeg";
+    if (download_url.rfind(".png") != std::string::npos) mime = "image/png";
+    else if (download_url.rfind(".gif") != std::string::npos) mime = "image/gif";
+    else if (download_url.rfind(".webp") != std::string::npos) mime = "image/webp";
+
+    return "data:" + mime + ";base64," + base64_encode(*bytes);
+}
+
+std::vector<std::string> OnebotClient::fetch_quoted_images(std::int64_t message_id) const {
+    std::vector<std::string> out;
+    if (message_id <= 0 || http_url_.empty()) return out;
+
+    nlohmann::json req;
+    req["message_id"] = message_id;
+    const auto resp = http_post_json(http_url_ + "/get_msg", req.dump(), http_access_token_);
+    if (!resp) return out;
+    try {
+        const auto j = nlohmann::json::parse(*resp);
+        const auto& segs = j.at("data").at("message");
+        for (const auto& seg : segs) {
+            if (seg.value("type", "") != "image") continue;
+            const auto& d = seg.value("data", nlohmann::json::object());
+            std::string ref = d.value("url", "");
+            if (ref.empty()) ref = d.value("file", "");
+            if (ref.empty()) continue;
+            if (auto data_url = fetch_image_data_url(ref)) out.push_back(*data_url);
+        }
+    } catch (const nlohmann::json::exception&) {
+    }
+    return out;
+}
+
+std::string OnebotClient::fetch_group_roles(std::int64_t group_id) const {
+    if (http_url_.empty()) return {};
+    nlohmann::json req;
+    req["group_id"] = group_id;
+    const auto resp = http_post_json(http_url_ + "/get_group_member_list", req.dump(),
+                                     http_access_token_);
+    if (!resp) return {};
+    try {
+        const auto j = nlohmann::json::parse(*resp);
+        const auto& members = j.at("data");
+        std::string owner;
+        std::string admins;
+        for (const auto& m : members) {
+            const std::string role = m.value("role", "");
+            std::string name = m.value("card", "");
+            if (name.empty()) name = m.value("nickname", "");
+            if (name.empty()) name = std::to_string(m.value("user_id", std::int64_t{0}));
+            if (role == "owner") {
+                owner = name;
+            } else if (role == "admin") {
+                if (!admins.empty()) admins += "、";
+                admins += name;
+            }
+        }
+        std::string out;
+        if (!owner.empty()) out += "群主：" + owner + "\n";
+        if (!admins.empty()) out += "管理员：" + admins + "\n";
+        return out;
+    } catch (const nlohmann::json::exception&) {
+        return {};
+    }
+}
+
+std::string OnebotClient::fetch_group_history(std::int64_t group_id, int count,
+                                              std::int64_t self_id) const {
+    if (http_url_.empty()) return {};
+    nlohmann::json req;
+    req["group_id"] = group_id;
+    req["count"] = count;
+    req["reverse_order"] = true;   // 最新在前
+    const auto resp = http_post_json(http_url_ + "/get_group_msg_history", req.dump(),
+                                     http_access_token_);
+    if (!resp) return {};
+    try {
+        const auto j = nlohmann::json::parse(*resp);
+        const auto& msgs = j.at("data").at("messages");
+        std::vector<std::string> lines;
+        for (const auto& m : msgs) {
+            if (m.value("user_id", std::int64_t{0}) == self_id) continue;   // 过滤机器人自己
+            const auto& sender = m.value("sender", nlohmann::json::object());
+            std::string name = sender.value("card", "");
+            if (name.empty()) name = sender.value("nickname", "");
+            if (name.empty()) name = std::to_string(m.value("user_id", std::int64_t{0}));
+            // 标注群内身份：群主 / 管理员
+            const std::string role = sender.value("role", "");
+            if (role == "owner") name += "（群主）";
+            else if (role == "admin") name += "（管理员）";
+
+            std::string text;
+            for (const auto& seg : m.value("message", nlohmann::json::array())) {
+                const auto type = seg.value("type", "");
+                if (type == "text") text += seg.at("data").value("text", "");
+                else if (type == "image") text += "[图片]";
+                else if (type == "at") text += "[@]";
+            }
+            if (text.empty()) continue;
+            lines.push_back(name + ": " + text);
+        }
+        // reverse_order=true 返回新→旧，反转为旧→新
+        std::string out;
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it) out += *it + "\n";
+        return out;
+    } catch (const nlohmann::json::exception&) {
+        return {};
+    }
 }
 
 void OnebotClient::cleanup() {
