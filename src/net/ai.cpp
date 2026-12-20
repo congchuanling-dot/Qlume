@@ -50,7 +50,7 @@ std::optional<std::string> AiClient::chat(const std::vector<ChatMessage>& messag
     nlohmann::json body;
     body["model"] = model_;
     for (const auto& m : messages) {
-        body["messages"].push_back({{"role", m.role}, {"content", m.content}});
+        body["messages"].push_back({{"role", role_to_string(m.role)}, {"content", m.content}});
     }
     const std::string payload = body.dump();
 

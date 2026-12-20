@@ -13,6 +13,27 @@ int utf8_char_len(unsigned char c) {
     return 1;  // 非法序列按单字节兜底
 }
 
+// 判断 text[pos] 是否是一个可断句标点的起点，返回其占用字节数（0 表示不是）
+std::size_t punct_len(const std::string& text, std::size_t pos) {
+    const unsigned char c = static_cast<unsigned char>(text[pos]);
+    // 单字节标点/空白
+    if (c == '\n' || c == ' ' || c == '!' || c == '?' || c == ';' ||
+        c == ':' || c == ',' || c == '.') {
+        return 1;
+    }
+    // 中文标点（UTF-8 三字节）：。！？；，、
+    static const char* kZh[] = {
+        "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F",
+        "\xEF\xBC\x9B", "\xEF\xBC\x8C", "\xE3\x80\x81",
+    };
+    if (pos + 3 <= text.size()) {
+        for (const char* p : kZh) {
+            if (text.compare(pos, 3, p, 3) == 0) return 3;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 bool BotEngine::should_reply(const IncomingMessage& msg) {
@@ -34,27 +55,50 @@ std::vector<std::string> BotEngine::split_reply(const std::string& text, int lim
         return parts;
     }
 
-    std::string cur;
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const std::size_t len = static_cast<std::size_t>(
-            utf8_char_len(static_cast<unsigned char>(text[i])));
-        // 当前段装不下下一个字符时，先切一段（保证每段至少一个字符）
-        if (cur.size() + len > static_cast<std::size_t>(limit) && !cur.empty()) {
-            parts.push_back(cur);
-            cur.clear();
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t remaining = text.size() - start;
+        if (remaining <= static_cast<std::size_t>(limit)) {
+            parts.push_back(text.substr(start));
+            break;
         }
-        cur.append(text, i, len);
-        i += len;
+
+        const std::size_t max_cut = start + static_cast<std::size_t>(limit);
+        // 优先在窗口内找一个标点作为切点
+        std::size_t cut = std::string::npos;
+        std::size_t plen = 0;
+        for (std::size_t pos = max_cut; pos > start; --pos) {
+            plen = punct_len(text, pos);
+            if (plen > 0) {
+                cut = pos;
+                break;
+            }
+        }
+
+        if (cut == std::string::npos) {
+            // 无标点：回退到 UTF-8 边界硬切
+            cut = max_cut;
+            while (cut > start && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            plen = 0;
+        }
+
+        parts.push_back(text.substr(start, cut - start + plen));
+        start = cut + plen;
     }
-    if (!cur.empty()) parts.push_back(cur);
     return parts;
 }
 
-BotEngine::BotEngine(int debounce_ms, int debounce_max_ms)
+BotEngine::BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads)
     : debounce_ms_(debounce_ms), debounce_max_ms_(debounce_max_ms) {
+    if (worker_threads < 1) worker_threads = 1;
     running_ = true;
-    worker_ = std::thread([this] { scheduler_loop(); });
+    scheduler_ = std::thread([this] { scheduler_loop(); });
+    workers_.reserve(static_cast<std::size_t>(worker_threads));
+    for (int i = 0; i < worker_threads; ++i) {
+        workers_.emplace_back([this] { worker_loop(); });
+    }
 }
 
 BotEngine::~BotEngine() {
@@ -77,6 +121,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
         p.first_at = now;
     }
     p.text += msg.text;
+    p.sender_id = msg.sender_id;   // 记录最后一次触发者，供上层按"人"维护记忆
     p.last_at = now;
     cv_.notify_one();
 }
@@ -84,7 +129,11 @@ void BotEngine::on_message(const IncomingMessage& msg) {
 void BotEngine::stop() {
     running_ = false;
     cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    work_cv_.notify_all();
+    if (scheduler_.joinable()) scheduler_.join();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
 }
 
 void BotEngine::scheduler_loop() {
@@ -97,31 +146,30 @@ void BotEngine::scheduler_loop() {
     };
 
     while (running_) {
-        // 1. 收集已到期的会话
-        std::vector<std::pair<SessionKey, std::string>> due;
+        // 1. 收集已到期且未在处理中的会话
+        std::vector<Task> due;
         const auto now = std::chrono::steady_clock::now();
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (deadline_of(it->second) <= now) {
-                due.emplace_back(it->first, it->second.text);
+            if (busy_.count(it->first) == 0 && deadline_of(it->second) <= now) {
+                due.push_back({it->first, it->second.sender_id, it->second.text});
+                busy_.insert(it->first);
                 it = pending_.erase(it);
             } else {
                 ++it;
             }
         }
 
-        // 2. 解锁后执行回调，避免在持锁状态下调用外部代码
+        // 2. 投递给 Worker 池，回到等待
         if (!due.empty()) {
-            lock.unlock();
-            for (const auto& kv : due) {
-                if (on_merge_) on_merge_(kv.first, kv.second);
-            }
-            lock.lock();
+            for (auto& t : due) queue_.push_back(std::move(t));
+            work_cv_.notify_all();
             continue;
         }
 
-        // 3. 计算下一个最早到期时间并等待
+        // 3. 计算下一个非 busy 会话的最早到期时间并等待
         auto next = std::chrono::steady_clock::time_point::max();
         for (const auto& kv : pending_) {
+            if (busy_.count(kv.first)) continue;
             const auto d = deadline_of(kv.second);
             if (d < next) next = d;
         }
@@ -131,6 +179,28 @@ void BotEngine::scheduler_loop() {
         } else {
             cv_.wait_until(lock, next);
         }
+    }
+}
+
+void BotEngine::worker_loop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (running_) {
+        work_cv_.wait(lock, [this] { return !running_ || !queue_.empty(); });
+        if (!running_ && queue_.empty()) break;
+
+        Task task = std::move(queue_.front());
+        queue_.pop_front();
+
+        lock.unlock();
+        try {
+            if (on_merge_) on_merge_(task.key, task.sender_id, task.text);
+        } catch (...) {
+            // 保持 Worker 存活，避免一条异常消息拖垮整个池
+        }
+        lock.lock();
+
+        busy_.erase(task.key);
+        cv_.notify_all();  // 唤醒调度线程，处理该会话期间新到达的消息
     }
 }
 

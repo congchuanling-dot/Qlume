@@ -38,6 +38,11 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.debounce_ms = j.value("debounce_ms", 2000);
         cfg.debounce_max_ms = j.value("debounce_max_ms", 7000);
         cfg.split_chars = j.value("split_chars", 1800);
+        cfg.worker_threads = j.value("worker_threads", 2);
+        cfg.heartbeat_timeout_ms = j.value("heartbeat_timeout_ms", 45000);
+        cfg.max_history = j.value("max_history", 20);
+        cfg.persona_path = j.value("persona_path", std::string{"config/persona.md"});
+        cfg.data_dir = j.value("data_dir", std::string{"data"});
         return cfg;
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;

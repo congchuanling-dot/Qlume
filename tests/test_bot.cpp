@@ -70,6 +70,13 @@ int main() {
         assert(parts.size() > 1);
         for (const auto& p : parts) assert(!p.empty());
     }
+    {
+        // 标点优先断句：切点落在句号后，而不是硬切中文
+        const auto parts = qlume::BotEngine::split_reply("你好。世界", 9);
+        assert(parts.size() == 2);
+        assert(parts[0] == "你好。");
+        assert(parts[1] == "世界");
+    }
 
     return 0;
 }

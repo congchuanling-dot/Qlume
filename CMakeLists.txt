@@ -13,6 +13,7 @@ add_executable(qlume
     src/config.cpp
     src/core/onebot.cpp
     src/core/bot.cpp
+    src/core/memory.cpp
     src/net/onebot_client.cpp
     src/net/ai.cpp
 )
@@ -27,7 +28,12 @@ add_executable(test_bot
     src/core/bot.cpp
 )
 
-foreach(target qlume test_onebot test_bot)
+add_executable(test_memory
+    tests/test_memory.cpp
+    src/core/memory.cpp
+)
+
+foreach(target qlume test_onebot test_bot test_memory)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -46,11 +52,11 @@ add_custom_target(compile_commands ALL
 
 if(MSVC)
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
-    foreach(target qlume test_onebot test_bot)
+    foreach(target qlume test_onebot test_bot test_memory)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
     endforeach()
 else()
-    foreach(target qlume test_onebot test_bot)
+    foreach(target qlume test_onebot test_bot test_memory)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()

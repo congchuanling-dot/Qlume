@@ -1,5 +1,6 @@
 #include "qlume/net/onebot_client.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <vector>
 
@@ -38,10 +39,18 @@ bool parse_ws_url(const std::string& url, WsUrl& out) {
     return true;
 }
 
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 }  // namespace
 
-OnebotClient::OnebotClient(std::string ws_url, std::string access_token)
-    : ws_url_(std::move(ws_url)), access_token_(std::move(access_token)) {}
+OnebotClient::OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms)
+    : ws_url_(std::move(ws_url)),
+      access_token_(std::move(access_token)),
+      heartbeat_timeout_ms_(heartbeat_timeout_ms) {}
 
 OnebotClient::~OnebotClient() {
     stop();
@@ -52,29 +61,47 @@ void OnebotClient::set_message_callback(MessageCallback cb) {
 }
 
 void OnebotClient::run() {
-    if (!connect_ws()) {
-        std::cout << "[onebot] 连接失败\n";
-        return;
+    int backoff_ms = 1000;
+    while (!stop_requested()) {
+        if (connect_ws()) {
+            std::cout << "[onebot] 已连接\n";
+            connection_lost_ = false;
+            last_heartbeat_ms_ = now_ms();
+            running_ = true;
+            recv_thread_ = std::thread([this] { receive_loop(); });
+            watchdog_ = std::thread([this] { watchdog_loop(); });
+
+            // 等待：stop 或断线
+            {
+                std::unique_lock<std::mutex> lock(stop_mutex_);
+                stop_cv_.wait(lock, [this] { return stop_requested_ || connection_lost_; });
+            }
+
+            running_ = false;
+            if (recv_thread_.joinable()) recv_thread_.join();
+            if (watchdog_.joinable()) watchdog_.join();
+            cleanup();
+            backoff_ms = 1000;   // 曾连接成功，重置退避
+        }
+
+        if (stop_requested()) break;
+
+        std::cout << "[onebot] " << backoff_ms << "ms 后重连...\n";
+        {
+            std::unique_lock<std::mutex> lock(stop_mutex_);
+            stop_cv_.wait_for(lock, std::chrono::milliseconds(backoff_ms),
+                              [this] { return stop_requested(); });
+        }
+        backoff_ms *= 2;
+        if (backoff_ms > 30000) backoff_ms = 30000;
     }
-    std::cout << "[onebot] 已连接\n";
-
-    running_ = true;
-    recv_thread_ = std::thread([this] { receive_loop(); });
-
-    std::unique_lock<std::mutex> lock(stop_mutex_);
-    stop_cv_.wait(lock, [this] { return stop_requested_; });
-
-    cleanup();
 }
 
 void OnebotClient::stop() {
     running_ = false;
+    stop_requested_ = true;
     if (websocket_) {
         WinHttpWebSocketClose(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-    }
-    {
-        std::lock_guard<std::mutex> lock(stop_mutex_);
-        stop_requested_ = true;
     }
     stop_cv_.notify_all();
 }
@@ -132,13 +159,38 @@ void OnebotClient::receive_loop() {
                                                   static_cast<DWORD>(buf.size()),
                                                   &bytes_read, &type);
         if (err != ERROR_SUCCESS) {
-            if (running_) {
-                std::cout << "[onebot] 连接断开\n";
-            }
             break;
         }
-        if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && on_message_) {
-            on_message_(std::string(buf.data(), bytes_read));
+
+        if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
+            std::string text(buf.data(), bytes_read);
+            // 心跳：用子串匹配 meta_event.heartbeat，避免每条消息都做完整 JSON 解析
+            if (text.find("\"heartbeat\"") != std::string::npos) {
+                last_heartbeat_ms_ = now_ms();
+            }
+            if (on_message_) on_message_(std::move(text));
+        }
+    }
+
+    if (running_) connection_lost_ = true;   // 非 stop 导致的退出 → 断线
+    stop_cv_.notify_all();
+}
+
+void OnebotClient::watchdog_loop() {
+    std::unique_lock<std::mutex> lock(stop_mutex_);
+    while (running_) {
+        // 用 wait_for 代替 sleep，便于 stop() 立即唤醒
+        if (stop_cv_.wait_for(lock, std::chrono::seconds(5),
+                              [this] { return !running_; })) {
+            break;
+        }
+        if (now_ms() - last_heartbeat_ms_ > heartbeat_timeout_ms_) {
+            // 心跳超时：强制断开，触发 receive_loop 退出 → run() 重连
+            if (websocket_) {
+                WinHttpWebSocketClose(websocket_.get(),
+                                      WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+            }
+            break;
         }
     }
 }
@@ -167,9 +219,6 @@ void OnebotClient::send_raw(const std::string& text) {
 }
 
 void OnebotClient::cleanup() {
-    if (recv_thread_.joinable()) {
-        recv_thread_.join();
-    }
     if (websocket_) {
         WinHttpWebSocketShutdown(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
                                  nullptr, 0);

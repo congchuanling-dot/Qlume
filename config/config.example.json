@@ -10,5 +10,10 @@
   },
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,
-  "split_chars": 1800
+  "split_chars": 1800,
+  "worker_threads": 2,
+  "heartbeat_timeout_ms": 45000,
+  "max_history": 20,
+  "persona_path": "config/persona.md",
+  "data_dir": "data"
 }

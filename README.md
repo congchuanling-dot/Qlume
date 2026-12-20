@@ -12,7 +12,7 @@
 |---|---|
 | 业务目标 | 让 QQ 号能自动回复消息，背后接大模型，支持私聊 / 群聊 @ 触发、多轮对话、历史记忆 |
 | 学习目标 | 掌握 C++17 的工程化开发：CMake、RAII、const 正确性、智能指针、多线程、网络编程、测试与调试 |
-| 技术栈 | C++17 + CMake + vcpkg + nlohmann/json + IXWebSocket + libcurl |
+| 技术栈 | C++17 + CMake + nlohmann/json + Windows 原生 WinHTTP（免第三方网络库） |
 | 运行环境 | Windows 10/11，VS 2022 Community（MSVC）或 MinGW g++ 10.3 |
 | 数据流 | QQ 客户端 → SnowLuma(OneBot v11 WS :3001) → Qlume → OpenAI 兼容 API |
 
@@ -27,10 +27,8 @@
 |---|---|---|
 | 语言标准 | C++17 | 稳定、MSVC/MinGW 都支持好；够用，不追新语法 |
 | 构建系统 | CMake（3.14+） | 现代 C++ 事实标准，target 化写法，便于扩展 |
-| 包管理 | vcpkg（manifest 模式） | 一条命令拉依赖，锁版本，跨机器可复现 |
+| 网络 | Windows 原生 WinHTTP | WS 客户端 + 大模型 HTTPS 调用，免 vcpkg，内置自动重连/心跳 |
 | JSON | nlohmann/json（单头文件） | 已在本机 `third_party` 中，语法简洁，学习成本低 |
-| WebSocket 客户端 | IXWebSocket | 轻量、回调式、自动重连，vcpkg 一键装 |
-| HTTP 客户端 | libcurl | 调 OpenAI 兼容 API，支持 TLS、超时、后续流式 |
 | 配置 | JSON（复用 nlohmann） | MVP 少引一个 TOML 库；后续需要再换 toml++ |
 | 测试 | `assert` 轻量测试 | 学习项目优先轻量，不引入重框架 |
 ---
@@ -128,28 +126,33 @@ SnowLuma  (OneBot v11 WS 服务端, ws://127.0.0.1:3001/)
 
 ```text
 Qlume/
-├─ CMakeLists.txt            # 构建定义
-├─ CMakePresets.json         # windows-x64-debug / release（Ninja + vcpkg toolchain）
-├─ vcpkg.json                # ixwebsocket / curl / nlohmann-json
-├─ .gitignore                # build/ vcpkg_installed/ config.local.json data/ *.log
+├─ CMakeLists.txt            # 构建定义（MSVC + Ninja）
+├─ CMakePresets.json         # windows-x64（Ninja）
+├─ .gitignore                # build/ config/config.json data/ *.log *.exe *.obj
 ├─ config/
 │  ├─ config.example.json    # 配置模板（不含真实密钥）
-│  └─ persona.md             # 机器人 system prompt（可热加载）
-├─ third_party/              # nlohmann/json.hpp（从工作区根复制进来）
+│  ├─ persona.md             # 机器人 system prompt（可热加载）
+│  └─ config.json            # 本地配置（含密钥，不入库）
+├─ third_party/              # nlohmann/json.hpp
+├─ include/qlume/
+│  ├─ config.hpp             # 配置结构 + 校验声明
+│  ├─ core/
+│  │  ├─ onebot.hpp          # 消息模型（含消息段）+ 解析声明
+│  │  ├─ bot.hpp             # 触发/防抖/Worker 池/分片
+│  │  └─ memory.hpp          # 短期滑窗 + 长期结构化记忆
+│  └─ net/
+│     ├─ ai.hpp              # OpenAI 兼容客户端
+│     ├─ onebot_client.hpp   # WS 客户端（WinHTTP）
+│     └─ winhttp_util.hpp    # WinHTTP RAII 句柄 + UTF-8 转换
 ├─ src/
-│  ├─ main.cpp               # 入口、--check 校验、生命周期、优雅退出
-│  ├─ config.hpp/.cpp        # 配置加载 + 环境变量覆盖 + 校验
-│  ├─ onebot.hpp/.cpp        # WS 连接、事件解析、send_*_msg、echo、重连
-│  ├─ ai.hpp/.cpp            # OpenAI 兼容客户端、历史裁剪、prompt 组装
-│  ├─ bot.hpp/.cpp           # 触发规则、白名单、防抖合并、分片、防循环、队列
-│  └─ store.hpp/.cpp         # 会话历史 JSON 存取 + 轻量日志
-├─ tests/                    # 每个模块一个 test_*.cpp，用 assert
-└─ scripts/
-   ├─ env.ps1                # 注入 VS 工具链 PATH
-   └─ run.ps1                # 一键构建 + 启动
+│  ├─ main.cpp               # 入口、--check、记忆/分片编排、优雅退出
+│  ├─ config.cpp
+│  ├─ core/{onebot,bot,memory}.cpp
+│  └─ net/{ai,onebot_client}.cpp
+└─ tests/                    # test_onebot / test_bot / test_memory，用 assert
 ```
 
-> 原则：**一个头文件配一个实现文件，文件名一致**。不超过 7 个 `.cpp`，避免碎文件。
+> 原则：**一个头文件配一个实现文件，文件名一致**。头文件在 `include/qlume` 下，实现按 core/net 分目录，避免碎文件。
 
 ---
 
@@ -1250,6 +1253,18 @@ DeepSeek 出错时也返回 HTTP 200 + 错误 JSON 体，先打印完整响应�
 
 ---
 
-## 11. 下一步
+## 11. 当前状态
 
-从**阶段 0** 开始，一阶段一阶段做，每阶段验收通过再进下一阶段。需要我帮你把某个阶段的骨架代码先搭出来（留给你补实现），随时说。
+阶段 0~7 已完成并可用，阶段 8（进阶）仍为可选、未实现。
+
+| 阶段 | 状态 |
+|---|---|
+| 0~2 工具链 / 配置 / 消息解析 | 完成 |
+| 3~4 WS 客户端 / AI 客户端 | 完成（WinHTTP 实现） |
+| 5 触发 / 防抖 / Worker 池 / 分片 | 完成（含标点优先分片、每会话串行） |
+| 6 会话历史持久化 | 完成（短期滑窗 + LLM 滚动总结；长期结构化记忆 + LLM 巩固 + 检索） |
+| 7 稳定性 | 完成（自动重连、心跳看门狗、Ctrl+C 优雅退出） |
+| 8 进阶 | 未做（流式、多模态、敏感词、表情包、语音、SQLite） |
+
+原 `main.cpp` 的 TODO 已落地：role 枚举、persona 人格、上下文记忆、分片改进；消息段结构已扩展，
+为后续多模态 / 表情包 / 敏感词预留了基础。敏感词、表情包、语音等仍属阶段 8 可选项。
