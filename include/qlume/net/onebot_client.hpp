@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "qlume/core/onebot.hpp"
-#include "qlume/net/winhttp_util.hpp"
+#include "qlume/util/http_utils.hpp"
 
 namespace qlume {
 
@@ -51,10 +51,13 @@ public:
     void run();
     void stop();
 
-    // 发送消息段数组（支持 text / face / reply 等），message 用 OneBot 段数组形式
-    void send_private_msg(std::int64_t user_id, const std::vector<ReplySegment>& segments);
-    void send_group_msg(std::int64_t group_id, const std::vector<ReplySegment>& segments);
-    void send_raw(const std::string& text);
+    // 发送消息段数组（支持 text / face / reply 等），message 用 OneBot 段数组形式。
+    // 通过 echo 等待 SnowLuma 回执后再返回，timeout_ms 超时返回 false。
+    bool send_private_msg(std::int64_t user_id, const std::vector<ReplySegment>& segments,
+                          int timeout_ms = 10000);
+    bool send_group_msg(std::int64_t group_id, const std::vector<ReplySegment>& segments,
+                        int timeout_ms = 10000);
+    bool send_raw(const std::string& text);
 
     // 下载图片（file 为 image 段的 file 标识或 url）并转成 base64 data URL；失败返回 nullopt
     std::optional<std::string> fetch_image_data_url(const std::string& file) const;
@@ -77,11 +80,26 @@ public:
     std::string fetch_member_role(std::int64_t group_id, std::int64_t user_id) const;
 
 private:
+    struct PendingReply {
+        bool done = false;
+        bool ok = false;
+        std::string wording;
+    };
+
     bool connect_ws();
     void receive_loop();
     void watchdog_loop();
     void cleanup();
     bool stop_requested() const { return stop_requested_.load(); }
+
+    // 发送 Action 并等待对应 echo 的回执；用于分片消息串行发送
+    bool send_message_and_wait(const std::string& action, const std::string& id_key,
+                               std::int64_t target_id,
+                               const std::vector<ReplySegment>& segments, int timeout_ms);
+    // 解析响应帧；返回 true 表示该帧是 Action 回执（已被消费，不交给事件回调）
+    bool handle_reply_frame(const std::string& text);
+    // 连接断开/停止时唤醒所有等待中的发送调用
+    void fail_pending(const std::string& reason);
 
     MessageCallback on_message_;
     std::string ws_url_;
@@ -104,6 +122,12 @@ private:
     std::mutex send_mutex_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
+
+    // echo 回执等待：send_message_and_wait 注册 PendingReply，接收线程回填
+    std::atomic<std::int64_t> echo_seq_{0};
+    std::mutex pending_mutex_;
+    std::condition_variable pending_cv_;
+    std::unordered_map<std::string, PendingReply> pending_replies_;
 
     // 成员信息缓存：key = "group_id:user_id"，TTL 5 分钟
     struct MemberCacheEntry {

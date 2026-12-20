@@ -9,7 +9,10 @@ namespace qlume {
 namespace onebot_keys {
 inline constexpr char kAction[] = "action";
 inline constexpr char kParams[] = "params";
+inline constexpr char kEcho[] = "echo";
 inline constexpr char kStatus[] = "status";
+inline constexpr char kRetcode[] = "retcode";
+inline constexpr char kWording[] = "wording";
 inline constexpr char kData[] = "data";
 
 inline constexpr char kPostType[] = "post_type";
@@ -58,7 +61,49 @@ inline constexpr char kUrl[] = "url";
 inline constexpr char kChoices[] = "choices";
 inline constexpr char kDelta[] = "delta";
 inline constexpr char kMessage[] = "message";
+// Tool Calling 字段
+inline constexpr char kTools[] = "tools";
+inline constexpr char kToolCalls[] = "tool_calls";
+inline constexpr char kToolCallId[] = "tool_call_id";
+inline constexpr char kFunction[] = "function";
+inline constexpr char kName[] = "name";
+inline constexpr char kDescriptionKey[] = "description";
+inline constexpr char kParameters[] = "parameters";
+inline constexpr char kArguments[] = "arguments";
+inline constexpr char kId[] = "id";
 }  // namespace ai_keys
+
+// 联网搜索请求/响应字段
+namespace search_keys {
+inline constexpr char kQuery[] = "query";
+inline constexpr char kMaxResults[] = "max_results";
+inline constexpr char kResults[] = "results";
+inline constexpr char kResult[] = "result";   // Bilibili 搜索接口返回的数组字段名
+inline constexpr char kTitle[] = "title";
+inline constexpr char kUrl[] = "url";
+inline constexpr char kContent[] = "content";
+inline constexpr char kSnippet[] = "snippet";
+inline constexpr char kDescription[] = "description";
+inline constexpr char kWeb[] = "web";
+inline constexpr char kLimit[] = "limit";
+inline constexpr char kDays[] = "days";
+inline constexpr char kDepth[] = "depth";
+inline constexpr char kUserId[] = "user_id";
+inline constexpr char kRepository[] = "repository";
+inline constexpr char kCommand[] = "command";
+inline constexpr char kPath[] = "path";
+inline constexpr char kStart[] = "start";
+inline constexpr char kEnd[] = "end";
+inline constexpr char kType[] = "type";
+inline constexpr char kPage[] = "page";
+inline constexpr char kDay[] = "day";
+inline constexpr char kSubtitle[] = "subtitle";
+inline constexpr char kComments[] = "comments";
+inline constexpr char kAi[] = "ai";
+inline constexpr char kRelated[] = "related";
+inline constexpr char kTarget[] = "target";
+inline constexpr char kMax[] = "max";
+}  // namespace search_keys
 
 // 记忆持久化（sessions.json / memory.json）字段
 namespace memory_keys {
@@ -91,7 +136,6 @@ inline constexpr char kAi[] = "ai";
 inline constexpr char kApiBase[] = "api_base";
 inline constexpr char kApiKeyEnv[] = "api_key_env";
 inline constexpr char kModel[] = "model";
-inline constexpr char kEnableWebSearch[] = "enable_web_search";
 inline constexpr char kDebounceMs[] = "debounce_ms";
 inline constexpr char kDebounceMaxMs[] = "debounce_max_ms";
 inline constexpr char kSplitChars[] = "split_chars";
@@ -107,6 +151,23 @@ inline constexpr char kGroupHistoryBackfillCount[] = "group_history_backfill_cou
 inline constexpr char kDbPath[] = "db_path";
 inline constexpr char kPersonaPath[] = "persona_path";
 inline constexpr char kDataDir[] = "data_dir";
+inline constexpr char kSendTimeoutMs[] = "send_timeout_ms";
+inline constexpr char kAgentMaxToolRounds[] = "agent_max_tool_rounds";
+inline constexpr char kWebSearch[] = "web_search";
+inline constexpr char kEnabled[] = "enabled";
+inline constexpr char kProvider[] = "provider";
+inline constexpr char kMaxResults[] = "max_results";
+inline constexpr char kTimeoutMs[] = "timeout_ms";
+inline constexpr char kFetchUrl[] = "fetch_url";
+inline constexpr char kMaxBytes[] = "max_bytes";
+inline constexpr char kMaxChars[] = "max_chars";
+inline constexpr char kMaxRedirects[] = "max_redirects";
+inline constexpr char kReposcope[] = "reposcope";
+inline constexpr char kRepos[] = "repos";
+inline constexpr char kDefaultRepo[] = "default_repo";
+inline constexpr char kMaxOutputBytes[] = "max_output_bytes";
+inline constexpr char kBiliscope[] = "biliscope";
+inline constexpr char kBiliBin[] = "bili_bin";
 }  // namespace config_keys
 
 }  // namespace qlume

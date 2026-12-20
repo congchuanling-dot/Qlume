@@ -8,8 +8,7 @@
   "ai": {
     "api_base": "https://ark.cn-beijing.volces.com/api/v3",
     "api_key_env": "ARK_API_KEY",
-    "model": "doubao-seed-2-1-lite-260915",
-    "enable_web_search": true
+    "model": "doubao-seed-2-1-lite-260915"
   },
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,
@@ -23,6 +22,37 @@
   "user_context_before_count": 10,
   "user_context_before_seconds": 300,
   "group_history_backfill_count": 100,
+  "send_timeout_ms": 10000,
+  "agent_max_tool_rounds": 4,
+  "web_search": {
+    "enabled": false,
+    "provider": "tavily",
+    "api_base": "",
+    "api_key_env": "TAVILY_API_KEY",
+    "max_results": 5,
+    "timeout_ms": 10000
+  },
+  "fetch_url": {
+    "timeout_ms": 20000,
+    "max_bytes": 6291456,
+    "max_chars": 12000,
+    "max_redirects": 5
+  },
+  "reposcope": {
+    "enabled": false,
+    "default_repo": "",
+    "repos": {
+      "qlume": "G:/beliveOnly/qqBot/Qlume"
+    },
+    "timeout_ms": 8000,
+    "max_output_bytes": 24576
+  },
+  "biliscope": {
+    "enabled": false,
+    "bili_bin": "bili",
+    "timeout_ms": 20000,
+    "max_output_bytes": 32768
+  },
   "db_path": "data/qlume.db",
   "persona_path": "config/persona.md",
   "data_dir": "data"

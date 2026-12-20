@@ -88,6 +88,7 @@ void OnebotClient::run() {
 void OnebotClient::stop() {
     running_ = false;
     stop_requested_ = true;
+    fail_pending("client stopping");
     if (websocket_) {
         WinHttpWebSocketClose(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
     }
@@ -156,6 +157,8 @@ void OnebotClient::receive_loop() {
             if (text.find("\"heartbeat\"") != std::string::npos) {
                 last_heartbeat_ms_ = steady_now_ms();
             }
+            // Action 回执优先消费，不交给事件回调
+            if (handle_reply_frame(text)) continue;
             if (on_message_) on_message_(std::move(text));
         }
     }
@@ -193,9 +196,11 @@ nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
             arr.push_back({{onebot_keys::kType, "text"},
                            {onebot_keys::kData, {{onebot_keys::kText, s.data}}}});
         } else if (s.kind == ReplySegment::Kind::kFace) {
-            arr.push_back({{onebot_keys::kType, "face"}, {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
+            arr.push_back({{onebot_keys::kType, "face"},
+                           {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
         } else {
-            arr.push_back({{onebot_keys::kType, "reply"}, {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
+            arr.push_back({{onebot_keys::kType, "reply"},
+                           {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
         }
     }
     return arr;
@@ -203,29 +208,136 @@ nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
 
 }  // namespace
 
-void OnebotClient::send_private_msg(std::int64_t user_id,
-                                    const std::vector<ReplySegment>& segments) {
+bool OnebotClient::handle_reply_frame(const std::string& text) {
+    if (text.find("\"echo\"") == std::string::npos) return false;
     nlohmann::json j;
-    j[onebot_keys::kAction] = "send_private_msg";
-    j[onebot_keys::kParams][onebot_keys::kUserId] = user_id;
-    j[onebot_keys::kParams][onebot_keys::kMessage] = segments_to_json(segments);
-    send_raw(j.dump());
+    try {
+        j = nlohmann::json::parse(text);
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
+    if (!j.is_object()) return false;
+    const std::string echo = json_field_str(j, onebot_keys::kEcho);
+    if (echo.rfind("qlume-", 0) != 0) return false;   // 非本客户端请求的回执
+
+    const bool ok = json_field_str(j, onebot_keys::kStatus) == "ok" &&
+                    json_field_i64(j, onebot_keys::kRetcode) == 0;
+    const std::string wording = json_field_str(j, onebot_keys::kWording);
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        const auto it = pending_replies_.find(echo);
+        if (it != pending_replies_.end()) {
+            it->second.done = true;
+            it->second.ok = ok;
+            it->second.wording = wording;
+            pending_cv_.notify_all();
+        }
+    }
+    return true;
 }
 
-void OnebotClient::send_group_msg(std::int64_t group_id,
-                                  const std::vector<ReplySegment>& segments) {
-    nlohmann::json j;
-    j[onebot_keys::kAction] = "send_group_msg";
-    j[onebot_keys::kParams][onebot_keys::kGroupId] = group_id;
-    j[onebot_keys::kParams][onebot_keys::kMessage] = segments_to_json(segments);
-    send_raw(j.dump());
+void OnebotClient::fail_pending(const std::string& reason) {
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        for (auto& kv : pending_replies_) {
+            if (!kv.second.done) {
+                kv.second.done = true;
+                kv.second.ok = false;
+                kv.second.wording = reason;
+            }
+        }
+    }
+    pending_cv_.notify_all();
 }
 
-void OnebotClient::send_raw(const std::string& text) {
+bool OnebotClient::send_message_and_wait(const std::string& action,
+                                         const std::string& id_key,
+                                         std::int64_t target_id,
+                                         const std::vector<ReplySegment>& segments,
+                                         int timeout_ms) {
+    if (timeout_ms < 1000) timeout_ms = 1000;
+    const std::string echo = "qlume-" + std::to_string(++echo_seq_);
+    nlohmann::json j;
+    j[onebot_keys::kAction] = action;
+    j[onebot_keys::kParams][id_key] = target_id;
+    j[onebot_keys::kParams][onebot_keys::kMessage] = segments_to_json(segments);
+    j[onebot_keys::kEcho] = echo;
+
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending_replies_[echo] = PendingReply{};
+    }
+    const auto started = std::chrono::steady_clock::now();
+    if (!send_raw(j.dump())) {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending_replies_.erase(echo);
+        std::cerr << "[" << format_local_time(now_epoch_seconds()) << "] [onebot] "
+                  << action << " echo=" << echo << " 发送失败\n";
+        return false;
+    }
+
+    bool done = false;
+    bool ok = false;
+    std::string wording;
+    {
+        std::unique_lock<std::mutex> lock(pending_mutex_);
+        const auto it = pending_replies_.find(echo);
+        if (it != pending_replies_.end()) {
+            pending_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                 [this, &echo] {
+                                     const auto cur = pending_replies_.find(echo);
+                                     return cur == pending_replies_.end() ||
+                                            cur->second.done;
+                                 });
+            const auto cur = pending_replies_.find(echo);
+            if (cur != pending_replies_.end()) {
+                done = cur->second.done;
+                ok = cur->second.ok;
+                wording = cur->second.wording;
+            }
+            pending_replies_.erase(echo);
+        }
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    if (!done || !ok) {
+        std::cerr << "[" << format_local_time(now_epoch_seconds()) << "] [onebot] "
+                  << action << " echo=" << echo << " 失败"
+                  << (done ? " wording=" + wording : " timeout")
+                  << " elapsed=" << elapsed << "ms\n";
+        return false;
+    }
+    std::cout << "[" << format_local_time(now_epoch_seconds()) << "] [onebot] "
+              << action << " echo=" << echo << " ok elapsed=" << elapsed << "ms\n";
+    return true;
+}
+
+bool OnebotClient::send_private_msg(std::int64_t user_id,
+                                    const std::vector<ReplySegment>& segments,
+                                    int timeout_ms) {
+    return send_message_and_wait("send_private_msg", onebot_keys::kUserId, user_id,
+                                 segments, timeout_ms);
+}
+
+bool OnebotClient::send_group_msg(std::int64_t group_id,
+                                  const std::vector<ReplySegment>& segments,
+                                  int timeout_ms) {
+    return send_message_and_wait("send_group_msg", onebot_keys::kGroupId, group_id,
+                                 segments, timeout_ms);
+}
+
+bool OnebotClient::send_raw(const std::string& text) {
     std::lock_guard<std::mutex> lock(send_mutex_);
-    if (!websocket_) return;
-    WinHttpWebSocketSend(websocket_.get(), WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                         const_cast<char*>(text.data()), static_cast<DWORD>(text.size()));
+    if (!websocket_) return false;
+    const DWORD err =
+        WinHttpWebSocketSend(websocket_.get(), WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                             const_cast<char*>(text.data()), static_cast<DWORD>(text.size()));
+    if (err != ERROR_SUCCESS) {
+        std::cerr << "[onebot] WebSocket 发送失败 err=" << err << "\n";
+        return false;
+    }
+    return true;
 }
 
 std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string& file) const {
@@ -380,6 +492,7 @@ std::string OnebotClient::fetch_member_role(std::int64_t group_id, std::int64_t 
 }
 
 void OnebotClient::cleanup() {
+    fail_pending("connection closed");
     if (websocket_) {
         WinHttpWebSocketShutdown(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
                                  nullptr, 0);

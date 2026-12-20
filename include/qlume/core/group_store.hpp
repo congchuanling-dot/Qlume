@@ -33,6 +33,13 @@ public:
     // 查询某群最近 limit 条消息，按时间正序返回（旧→新）
     std::vector<GroupMessage> recent(std::int64_t group_id, int limit) const;
 
+    // 在当前群内按内容关键词搜索消息，按时间倒序返回（最新在前）。
+    // filter_user_id > 0 时只看该用户；since_time > 0 时只看该时间之后的消息。
+    std::vector<GroupMessage> search_messages(std::int64_t group_id,
+                                              const std::string& keyword,
+                                              std::int64_t filter_user_id,
+                                              std::int64_t since_time, int limit) const;
+
     // 查询某人在触发消息之前的时间窗内发言（不含触发消息本身），按时间正序返回。
     // anchor_time 为触发消息的 Unix 秒；anchor_message_seq 为触发消息序号（0 表示未知），
     // 用于同一秒内多条消息的先后判断；window_seconds <= 0 表示不限制下限。

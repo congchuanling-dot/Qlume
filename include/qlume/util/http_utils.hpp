@@ -2,11 +2,19 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <windows.h>
 #include <winhttp.h>
 
 namespace qlume {
+
+// 通用 HTTP 请求头
+struct HttpHeader {
+    std::string name;
+    std::string value;
+};
 
 // 解析后的 URL 片段（WinHTTP 宽字符形式）
 struct UrlParts {
@@ -30,5 +38,35 @@ std::optional<std::string> http_get_bytes(const std::string& url);
 // WinHTTP POST JSON（带 Authorization），返回响应体；失败返回 nullopt
 std::optional<std::string> http_post_json(const std::string& url, const std::string& body,
                                           const std::string& token);
+
+// 通用 WinHTTP 请求：支持自定义方法/请求头/请求体与超时；仅 2xx 视为成功
+std::optional<std::string> http_request(const std::string& method, const std::string& url,
+                                        const std::vector<HttpHeader>& headers,
+                                        const std::string& body, int timeout_ms = 10000);
+
+// URL 查询参数编码（RFC 3986 非保留字符原样保留，其余 %XX）
+std::string url_encode(std::string_view text);
+
+// RAII 封装 WinHTTP 句柄：析构时自动关闭，避免手动 CloseHandle 遗漏
+class WinHandle {
+public:
+    WinHandle() = default;
+    explicit WinHandle(HINTERNET h) : handle_(h) {}
+    ~WinHandle() { reset(); }
+
+    WinHandle(const WinHandle&) = delete;
+    WinHandle& operator=(const WinHandle&) = delete;
+
+    void reset(HINTERNET h = nullptr) {
+        if (handle_ != nullptr) WinHttpCloseHandle(handle_);
+        handle_ = h;
+    }
+
+    HINTERNET get() const { return handle_; }
+    explicit operator bool() const { return handle_ != nullptr; }
+
+private:
+    HINTERNET handle_ = nullptr;
+};
 
 }  // namespace qlume

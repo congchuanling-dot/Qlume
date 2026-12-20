@@ -2,12 +2,14 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
 #include "qlume/config.hpp"
+#include "qlume/core/agent.hpp"
 #include "qlume/core/bot.hpp"
 #include "qlume/core/group_store.hpp"
 #include "qlume/core/memory.hpp"
@@ -15,6 +17,7 @@
 #include "qlume/net/ai.hpp"
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/persona.hpp"
+#include "qlume/tools/builtin_tools.hpp"
 #include "qlume/util/time_utils.hpp"
 
 // Ctrl+C 优雅退出：控制台信号处理只置标志，由主线程完成收尾
@@ -134,7 +137,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model, cfg->ai.enable_web_search);
+    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model);
     qlume::OnebotClient client(cfg->onebot.ws_url, cfg->onebot.access_token,
                                cfg->heartbeat_timeout_ms,
                                cfg->onebot.http_url, cfg->onebot.http_access_token);
@@ -146,6 +149,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     qlume::Persona persona;
+    // 通用 Agent 工具包：按配置注册 search_group_history / fetch_url / reposcope / biliscope / web_search
+    qlume::ToolRegistry tools;
+    qlume::register_builtin_tools(tools, *cfg, store);
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads,
                          cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms);
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
@@ -223,8 +229,25 @@ int main(int argc, char* argv[]) {
 
         const auto messages = memory.build_prompt(user_id, msg.key, persona.get(cfg->persona_path),
                                                   msg.text, data_urls, gctx);
-        // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
-        const auto reply = ai.chat_stream(messages);
+        // 有工具时走通用 Agent 工具调用循环；失败则回退普通流式对话
+        std::optional<std::string> reply;
+        if (!tools.empty()) {
+            const qlume::CompletionFn complete =
+                [&ai](const std::vector<qlume::ChatMessage>& msgs,
+                      const std::vector<qlume::ToolSpec>& specs) {
+                    return ai.chat_with_tools(msgs, specs);
+                };
+            const qlume::ToolContext tool_ctx{is_group ? msg.key.peer_id : 0, user_id};
+            reply = qlume::run_agent_loop(tools, messages, complete,
+                                          cfg->agent_max_tool_rounds, tool_ctx);
+            if (!reply) {
+                std::cerr << "[agent] 工具调用失败或超过最大轮数，回退普通对话\n";
+                reply = ai.chat_stream(messages);
+            }
+        } else {
+            // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
+            reply = ai.chat_stream(messages);
+        }
         if (!reply || reply->empty()) return;
 
         // 静默：AI 明确请求不回（[[noreply]]）
@@ -234,8 +257,10 @@ int main(int argc, char* argv[]) {
         memory.record_and_consolidate(ai, msg.key, user_id, mem_text, *reply);
         memory.save();
 
-        // 多气泡 [[split]] + 表情/分片 + 群聊引用回复
+        // 多气泡 [[split]] + 表情/分片 + 群聊引用回复；
+        // 每片等待 SnowLuma echo 回执后再发下一片，保证顺序；失败重试一次后中止后续分片
         bool first_msg = true;
+        bool send_aborted = false;
         for (const auto& bubble : qlume::split_bubbles(*reply, 6)) {
             const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
             for (const auto& segs : reply_msgs) {
@@ -245,9 +270,24 @@ int main(int argc, char* argv[]) {
                                                  std::to_string(msg.message_id)});
                 }
                 first_msg = false;
-                if (is_group) client.send_group_msg(msg.key.peer_id, parts);
-                else client.send_private_msg(msg.key.peer_id, parts);
+                bool sent = false;
+                for (int attempt = 1; attempt <= 2 && !sent; ++attempt) {
+                    sent = is_group
+                               ? client.send_group_msg(msg.key.peer_id, parts,
+                                                       cfg->send_timeout_ms)
+                               : client.send_private_msg(msg.key.peer_id, parts,
+                                                         cfg->send_timeout_ms);
+                    if (!sent) {
+                        std::cerr << "[send] 分片发送失败，第 " << attempt << " 次尝试\n";
+                    }
+                }
+                if (!sent) {
+                    std::cerr << "[send] 分片发送失败，停止后续分片以避免乱序\n";
+                    send_aborted = true;
+                    break;
+                }
             }
+            if (send_aborted) break;
         }
     });
 

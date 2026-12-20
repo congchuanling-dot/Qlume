@@ -5,16 +5,19 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 namespace qlume {
 
 // 消息角色
-enum class Role { kSystem, kUser, kAssistant };
+enum class Role { kSystem, kUser, kAssistant, kTool };
 
 inline std::string role_to_string(Role role) {
     switch (role) {
         case Role::kSystem: return "system";
         case Role::kUser: return "user";
         case Role::kAssistant: return "assistant";
+        case Role::kTool: return "tool";
     }
     return "user";
 }
@@ -22,20 +25,36 @@ inline std::string role_to_string(Role role) {
 inline Role role_from_string(const std::string& s) {
     if (s == "system") return Role::kSystem;
     if (s == "assistant") return Role::kAssistant;
+    if (s == "tool") return Role::kTool;
     return Role::kUser;
 }
+
+// 模型返回的一次工具调用（OpenAI 兼容格式）
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;   // JSON 字符串
+};
+
+// 提供给模型的工具定义
+struct ToolSpec {
+    std::string name;
+    std::string description;
+    nlohmann::json parameters = nlohmann::json::object();   // JSON Schema
+};
 
 struct ChatMessage {
     Role role = Role::kUser;
     std::string content;                    // 纯文本
     std::vector<std::string> image_urls;    // 图片（base64 data URL 或 http url，多模态）
+    std::vector<ToolCall> tool_calls;       // assistant 发起的工具调用
+    std::string tool_call_id;               // tool 消息对应的调用 id
 };
 
 // 调用 OpenAI 兼容 Chat Completions 接口的客户端
 class AiClient {
 public:
-    AiClient(std::string api_base, std::string api_key, std::string model,
-             bool enable_web_search = false);
+    AiClient(std::string api_base, std::string api_key, std::string model);
 
     // 发送多轮对话，返回助手回复文本；失败返回 nullopt
     std::optional<std::string> chat(const std::vector<ChatMessage>& messages) const;
@@ -46,11 +65,15 @@ public:
         const std::vector<ChatMessage>& messages,
         const std::function<void(const std::string&)>& on_delta = {}) const;
 
+    // 带工具定义的非流式请求，返回完整的 assistant 消息（可能包含 tool_calls）
+    std::optional<ChatMessage> chat_with_tools(
+        const std::vector<ChatMessage>& messages,
+        const std::vector<ToolSpec>& tools) const;
+
 private:
     std::string api_base_;
     std::string api_key_;
     std::string model_;
-    bool enable_web_search_;
 };
 
 }  // namespace qlume

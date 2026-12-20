@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <string>
 
@@ -16,7 +17,42 @@ struct AiConfig {
     std::string api_base;
     std::string api_key_env;
     std::string model;
-    bool enable_web_search = false;   // 豆包搜索（需控制台开通「豆包搜索」组件）
+};
+
+// 联网搜索工具配置（Agent Tool 模式，不再依赖模型厂商的 web_search_options）
+struct WebSearchConfig {
+    bool enabled = false;
+    std::string provider = "tavily";   // tavily / brave / searxng / bing / so
+                                       // bing 遇到中文查询会自动改用 360 搜索兜底
+    std::string api_base;              // 空则使用 provider 默认地址
+    std::string api_key_env = "TAVILY_API_KEY";
+    int max_results = 5;
+    int timeout_ms = 10000;
+};
+
+// fetch_url 安全网页抓取配置
+struct FetchUrlConfig {
+    int timeout_ms = 20000;
+    int max_bytes = 6 * 1024 * 1024;
+    int max_chars = 12000;
+    int max_redirects = 5;
+};
+
+// reposcope 只读 Git 仓库查询配置：repo_id -> 本地仓库根目录
+struct ReposcopeConfig {
+    bool enabled = false;
+    std::string default_repo;                     // 未传 repo 时使用的 id
+    std::map<std::string, std::string> repos;     // 允许访问的仓库白名单
+    int timeout_ms = 8000;
+    int max_output_bytes = 24576;
+};
+
+// biliscope 外部 bili CLI 包装配置（只读查询）
+struct BiliscopeConfig {
+    bool enabled = false;
+    std::string bili_bin = "bili";
+    int timeout_ms = 20000;
+    int max_output_bytes = 32768;
 };
 
 // 全部成员默认构造即“空”，加载失败时用 std::optional 表达“无配置”
@@ -38,6 +74,12 @@ struct AppConfig {
     int user_context_before_seconds = 300;
     // 群历史回填条数（0 表示不回填）
     int group_history_backfill_count = 100;
+    int send_timeout_ms = 10000;        // 单条消息发送等待回执超时
+    int agent_max_tool_rounds = 4;      // Agent 工具调用最大轮数
+    WebSearchConfig web_search;         // 联网搜索工具
+    FetchUrlConfig fetch_url;           // 安全网页抓取工具
+    ReposcopeConfig reposcope;          // Git 仓库只读查询工具
+    BiliscopeConfig biliscope;          // B 站 CLI 包装工具
     std::string db_path;            // 群消息 SQLite 路径；空则使用 data_dir/qlume.db
     std::string persona_path = "config/persona.md";
     std::string data_dir = "data";

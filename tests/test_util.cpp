@@ -6,6 +6,7 @@
 #include "qlume/util/http_utils.hpp"
 #include "qlume/util/json_keys.hpp"
 #include "qlume/util/json_utils.hpp"
+#include "qlume/util/process_utils.hpp"
 #include "qlume/util/string_utils.hpp"
 #include "qlume/util/time_utils.hpp"
 #include "qlume/util/validation_utils.hpp"
@@ -57,7 +58,8 @@ int main() {
         assert(std::string(onebot_keys::kMessageId) == "message_id");
         assert(std::string(ai_keys::kMessages) == "messages");
         assert(std::string(memory_keys::kLastAccessedAt) == "last_accessed_at");
-        assert(std::string(config_keys::kEnableWebSearch) == "enable_web_search");
+        assert(std::string(config_keys::kWebSearch) == "web_search");
+        assert(std::string(search_keys::kResults) == "results");
     }
 
     // ---- json_utils ----
@@ -132,6 +134,26 @@ int main() {
         assert(parse_url(to_wide("https://api.deepseek.com/v1/chat/completions"), q));
         assert(q.host == L"api.deepseek.com" && q.port == 443);
         assert(q.path == L"/v1/chat/completions");
+
+        assert(url_encode("abc 123/中文") == "abc%20123%2F%E4%B8%AD%E6%96%87");
+        assert(url_encode("a-b_c.d~") == "a-b_c.d~");
+    }
+
+    // ---- process_utils：外部命令执行 ----
+    {
+        const auto r = run_process("cmd.exe", {"/d", "/c", "echo qlume_process_test"});
+        assert(r.started && !r.timed_out && r.exit_code == 0);
+        assert(r.output.find("qlume_process_test") != std::string::npos);
+        const auto bad = run_process("qlume_no_such_executable_xyz", {});
+        assert(!bad.started);
+    }
+
+    // ---- json_keys / 新增常量的基本校验 ----
+    {
+        assert(std::string(search_keys::kCommand) == "command");
+        assert(std::string(search_keys::kRepository) == "repository");
+        assert(std::string(config_keys::kReposcope) == "reposcope");
+        assert(std::string(config_keys::kBiliscope) == "biliscope");
     }
 
     return 0;

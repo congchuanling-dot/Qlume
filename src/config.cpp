@@ -25,7 +25,6 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.ai.api_base = ai.at(config_keys::kApiBase).get<std::string>();
         cfg.ai.api_key_env = ai.at(config_keys::kApiKeyEnv).get<std::string>();
         cfg.ai.model = ai.at(config_keys::kModel).get<std::string>();
-        cfg.ai.enable_web_search = ai.value(config_keys::kEnableWebSearch, false);
         cfg.debounce_ms = j.value(config_keys::kDebounceMs, 2000);
         cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 7000);
         cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
@@ -39,6 +38,56 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.user_context_before_seconds = j.value(config_keys::kUserContextBeforeSeconds, 300);
         cfg.group_history_backfill_count =
             j.value(config_keys::kGroupHistoryBackfillCount, 100);
+        cfg.send_timeout_ms = j.value(config_keys::kSendTimeoutMs, 10000);
+        cfg.agent_max_tool_rounds = j.value(config_keys::kAgentMaxToolRounds, 4);
+        const auto ws_it = j.find(config_keys::kWebSearch);
+        if (ws_it != j.end() && ws_it->is_object()) {
+            const auto& ws = *ws_it;
+            cfg.web_search.enabled = ws.value(config_keys::kEnabled, false);
+            cfg.web_search.provider =
+                ws.value(config_keys::kProvider, std::string{"tavily"});
+            cfg.web_search.api_base = ws.value(config_keys::kApiBase, std::string{});
+            cfg.web_search.api_key_env =
+                ws.value(config_keys::kApiKeyEnv, std::string{"TAVILY_API_KEY"});
+            cfg.web_search.max_results = ws.value(config_keys::kMaxResults, 5);
+            cfg.web_search.timeout_ms = ws.value(config_keys::kTimeoutMs, 10000);
+        }
+        const auto fetch_it = j.find(config_keys::kFetchUrl);
+        if (fetch_it != j.end() && fetch_it->is_object()) {
+            const auto& f = *fetch_it;
+            cfg.fetch_url.timeout_ms = f.value(config_keys::kTimeoutMs, 20000);
+            cfg.fetch_url.max_bytes = f.value(config_keys::kMaxBytes, 6 * 1024 * 1024);
+            cfg.fetch_url.max_chars = f.value(config_keys::kMaxChars, 12000);
+            cfg.fetch_url.max_redirects = f.value(config_keys::kMaxRedirects, 5);
+        }
+        const auto repo_it = j.find(config_keys::kReposcope);
+        if (repo_it != j.end() && repo_it->is_object()) {
+            const auto& r = *repo_it;
+            cfg.reposcope.enabled = r.value(config_keys::kEnabled, false);
+            cfg.reposcope.default_repo =
+                r.value(config_keys::kDefaultRepo, std::string{});
+            cfg.reposcope.timeout_ms = r.value(config_keys::kTimeoutMs, 8000);
+            cfg.reposcope.max_output_bytes =
+                r.value(config_keys::kMaxOutputBytes, 24576);
+            const auto repos_it = r.find(config_keys::kRepos);
+            if (repos_it != r.end() && repos_it->is_object()) {
+                for (auto it = repos_it->begin(); it != repos_it->end(); ++it) {
+                    if (it.value().is_string()) {
+                        cfg.reposcope.repos[it.key()] = it.value().get<std::string>();
+                    }
+                }
+            }
+        }
+        const auto bili_it = j.find(config_keys::kBiliscope);
+        if (bili_it != j.end() && bili_it->is_object()) {
+            const auto& b = *bili_it;
+            cfg.biliscope.enabled = b.value(config_keys::kEnabled, false);
+            cfg.biliscope.bili_bin =
+                b.value(config_keys::kBiliBin, std::string{"bili"});
+            cfg.biliscope.timeout_ms = b.value(config_keys::kTimeoutMs, 20000);
+            cfg.biliscope.max_output_bytes =
+                b.value(config_keys::kMaxOutputBytes, 32768);
+        }
         cfg.db_path = j.value(config_keys::kDbPath, std::string{});
         cfg.persona_path =
             j.value(config_keys::kPersonaPath, std::string{"config/persona.md"});

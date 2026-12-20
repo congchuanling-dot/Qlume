@@ -50,13 +50,15 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | config | `config.hpp/.cpp` | JSON 配置加载 + 校验 | nlohmann/json |
 | persona | `persona.hpp/.cpp` | 人格 system prompt 热加载 | 无 |
 | onebot | `core/onebot.hpp/.cpp` | 消息/群消息模型 + 事件解析 + 摘要格式化（纯函数） | nlohmann/json |
+| agent | `core/agent.hpp/.cpp` | Agent 工具注册表 + ToolContext + tool_calls 调用循环 | ai |
 | bot | `core/bot.hpp/.cpp` | 触发/防抖/自适应续接等待/Worker 池/分片 | onebot |
-| group_store | `core/group_store.hpp/.cpp` | 群消息 SQLite 仓库（全量持久化、历史回填、按人前后查询） | onebot, sqlite3 |
+| group_store | `core/group_store.hpp/.cpp` | 群消息 SQLite 仓库（全量持久化、历史回填、按人前后查询、关键词搜索） | onebot, sqlite3 |
+| tools | `tools/*.hpp/.cpp` | Agent 工具包：统一注册入口 + 具体工具实现 | agent, group_store, util |
 | memory | `core/memory.hpp/.cpp` | 短期滑窗 + 长期记忆 + LLM 编排 | bot, ai |
-| ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS） | winhttp_util, util |
-| onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳） | winhttp_util, util |
-| winhttp_util | `net/winhttp_util.hpp` | WinHTTP RAII 句柄 | 无 |
-| util | `util/*.hpp/.cpp` | 通用工具包：字符串/编码、JSON（含字段名常量）、时间、文件、HTTP/URL、文本校验 | nlohmann/json, WinHTTP |
+| ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS，含 Tool Calling） | util |
+| onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳+echo 回执串行发送） | util |
+| tools | `tools/*.hpp/.cpp` | Agent 工具包：`register_builtin_tools` + search_group_history / fetch_url / web_search / reposcope / biliscope | core, util, config |
+| util | `util/*.hpp/.cpp` | 通用工具包：字符串/编码、JSON（含字段名常量）、时间、文件、HTTP/URL/WinHandle、进程、文本校验 | nlohmann/json, WinHTTP |
 
 依赖规则：**core 不依赖 net 的具体实现细节**；`memory` 通过 `AiClient` 声明使用网络，
 网络实现集中在 `net/`。新增模块必须明确其所属层（core / net / 顶层）并在此登记。
@@ -68,7 +70,7 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | WS 接收线程 | 收事件 → 解析 → 群消息写 SQLite → `bot.on_message` | **禁止做网络调用**，只做本地入库与写防抖缓冲 |
 | 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
 | Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（`busy_` 集合保证） |
-| 发送 | 任意线程调 `send_*_msg` | `send_raw` 内部已加锁 |
+| 发送 | Worker 线程调 `send_*_msg`（带 echo 等待回执） | 分片串行确认发送；`send_raw` 内部加锁 |
 
 ---
 
@@ -105,8 +107,8 @@ Qlume/
 │  ├─ config.example.json    # 配置模板（新增配置项必须同步这里）
 │  ├─ persona.md             # 人格提示词（可热加载）
 │  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
-├─ include/qlume/            # 头文件，按 core / net / util / 顶层分层
-├─ src/                      # 实现，与头文件一一对应（util/ 为通用工具包）
+├─ include/qlume/            # 头文件，按 core / net / tools / util / 顶层分层
+├─ src/                      # 实现，与头文件一一对应（tools/ 为 Agent 工具包，util/ 为通用工具）
 ├─ tests/                    # test_*.cpp，一个模块一个（含 test_group_store.cpp / test_util.cpp）
 ├─ third_party/              # nlohmann/json.hpp + sqlite/sqlite3.c/.h（勿改动）
 └─ build/ data/              # 构建产物 / 运行时数据（勿提交，群消息库 data/qlume.db）
@@ -125,7 +127,8 @@ Qlume/
 | `util/json_utils.hpp/.cpp` | JSON 安全取整/取字符串、从文本提取 JSON 对象 |
 | `util/time_utils.hpp/.cpp` | Unix 秒、单调毫秒、本地时间格式化 |
 | `util/file_utils.hpp/.cpp` | 目录创建、原子写文件、整文件读取 |
-| `util/http_utils.hpp/.cpp` | URL 解析（ws/http/https）、WinHTTP GET/POST JSON |
+| `util/process_utils.hpp/.cpp` | 外部只读 CLI 进程执行（CreateProcess + 管道捕获 + 超时/输出上限） |
+| `util/http_utils.hpp/.cpp` | URL 解析（ws/http/https）、WinHTTP GET/POST JSON、通用 HTTP 请求、URL 编码、WinHandle RAII |
 | `util/validation_utils.hpp/.cpp` | 文本完整度校验（是否没说完） |
 
 ### 2.3 构建与测试（唯一可执行方式）
@@ -140,12 +143,14 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\C
 cmake --preset win64
 cmake --build --preset win64
 
-# 五个测试，全部 exit 0 才算通过
+# 七个测试，全部 exit 0 才算通过
 .\build\test_onebot.exe
 .\build\test_bot.exe
 .\build\test_memory.exe
 .\build\test_group_store.exe
 .\build\test_util.exe
+.\build\test_agent.exe
+.\build\test_tools.exe
 ```
 
 - **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。

@@ -193,6 +193,52 @@ std::vector<GroupMessage> GroupStore::recent(std::int64_t group_id, int limit) c
     return out;
 }
 
+std::vector<GroupMessage> GroupStore::search_messages(std::int64_t group_id,
+                                                      const std::string& keyword,
+                                                      std::int64_t filter_user_id,
+                                                      std::int64_t since_time,
+                                                      int limit) const {
+    std::vector<GroupMessage> out;
+    if (limit <= 0 || keyword.empty()) return out;
+    if (limit > 50) limit = 50;
+
+    // 转义 LIKE 通配符，避免用户输入的 % _ 被当作模式
+    std::string pattern;
+    pattern.reserve(keyword.size() + 2);
+    pattern.push_back('%');
+    for (char c : keyword) {
+        if (c == '\\' || c == '%' || c == '_') pattern.push_back('\\');
+        pattern.push_back(c);
+    }
+    pattern.push_back('%');
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ == nullptr) return out;
+
+    std::string sql = std::string("SELECT ") + kSelectColumns +
+                      " FROM group_messages WHERE group_id = ? AND content LIKE ? ESCAPE '\\'";
+    if (filter_user_id > 0) sql += " AND user_id = ?";
+    if (since_time > 0) sql += " AND time >= ?";
+    sql += " ORDER BY time DESC, message_seq DESC, rowid DESC LIMIT ?;";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        last_error_ = sqlite3_errmsg(db_);
+        return out;
+    }
+    int idx = 1;
+    sqlite3_bind_int64(stmt, idx++, group_id);
+    bind_text(stmt, idx++, pattern);
+    if (filter_user_id > 0) sqlite3_bind_int64(stmt, idx++, filter_user_id);
+    if (since_time > 0) sqlite3_bind_int64(stmt, idx++, since_time);
+    sqlite3_bind_int(stmt, idx, limit);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        out.push_back(read_row(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
 std::vector<GroupMessage> GroupStore::messages_before_user(std::int64_t group_id,
                                                            std::int64_t user_id,
                                                            std::int64_t anchor_time,

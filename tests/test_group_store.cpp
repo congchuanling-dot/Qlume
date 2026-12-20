@@ -71,6 +71,25 @@ int main() {
         auto before_exclude = store.messages_before_user(1001, 11, 1020, 0, 102, 100, 10);
         assert(before_exclude.size() == 1 && before_exclude[0].message_id == -101);
 
+        // 内容搜索：关键词、通配符转义、用户过滤、时间过滤、条数限制
+        auto k1 = make_msg(1003, 301, 11, 2000, "今天天气很好 100%");
+        auto k2 = make_msg(1003, 302, 22, 2100, "天气不错_适合出门");
+        auto k3 = make_msg(1003, 303, 11, 2200, "明天的天气如何");
+        assert(store.append(k1) && store.append(k2) && store.append(k3));
+        auto hits = store.search_messages(1003, "天气", 0, 0, 10);
+        assert(hits.size() == 3);
+        assert(hits[0].message_id == 303 && hits[2].message_id == 301);   // 最新在前
+        assert(store.search_messages(1003, "天气", 11, 0, 10).size() == 2);
+        assert(store.search_messages(1003, "天气", 0, 2150, 10).size() == 1);
+        assert(store.search_messages(1003, "天气", 0, 0, 1).size() == 1);
+        // LIKE 通配符应按字面量匹配
+        assert(store.search_messages(1003, "100%", 0, 0, 10).size() == 1);
+        auto pct_hits = store.search_messages(1003, "%", 0, 0, 10);
+        assert(pct_hits.size() == 1 && pct_hits[0].message_id == 301);
+        auto underscore_hits = store.search_messages(1003, "_", 0, 0, 10);
+        assert(underscore_hits.size() == 1 && underscore_hits[0].message_id == 302);
+        assert(store.search_messages(1003, "不存在的内容", 0, 0, 10).empty());
+
         // 同一秒内按 message_seq 区分先后：seq=6 的消息在 seq=5 之后
         auto same_sec_a = make_msg(1002, 201, 11, 1010, "same-a");
         same_sec_a.message_seq = 5;
