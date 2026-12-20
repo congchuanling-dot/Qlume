@@ -164,5 +164,57 @@ int main() {
         assert(!run_agent_loop(reg, {}, complete, 3).has_value());
     }
 
+    // ---- 工具门禁：按发送者权限过滤 specs 并拒绝越权执行 ----
+    {
+        ToolRegistry reg;
+        ToolSpec open;
+        open.name = "guest_ok";
+        open.description = "访客可用";
+        open.allow_guest = true;
+        reg.register_tool(open, [](const nlohmann::json&, const ToolContext&) -> std::string {
+            return "ok";
+        });
+        ToolSpec secret;
+        secret.name = "secret";
+        secret.description = "仅白名单可用";
+        secret.allow_guest = false;
+        reg.register_tool(secret, [](const nlohmann::json&, const ToolContext&) -> std::string {
+            return "secret";
+        });
+
+        ToolContext owner;   // 默认 owner
+        assert(owner.role == SenderRole::kOwner);
+        assert(reg.specs_for(owner).size() == 2);
+        assert(reg.execute("secret", "{}", owner) == "secret");
+
+        ToolContext guest;
+        guest.role = SenderRole::kGuest;
+        const auto guest_specs = reg.specs_for(guest);
+        assert(guest_specs.size() == 1);
+        assert(guest_specs[0].name == "guest_ok");
+        assert(reg.execute("guest_ok", "{}", guest) == "ok");
+        assert(reg.execute("secret", "{}", guest).find("权限不足") != std::string::npos);
+
+        ToolContext blocked;
+        blocked.role = SenderRole::kBlocked;
+        assert(reg.specs_for(blocked).empty());
+        assert(reg.execute("guest_ok", "{}", blocked).find("权限不足") != std::string::npos);
+
+        // run_agent_loop 给模型只暴露当前身份可见的工具
+        int visible = 0;
+        const CompletionFn complete = [&](const std::vector<ChatMessage>&,
+                                          const std::vector<ToolSpec>& specs)
+            -> std::optional<ChatMessage> {
+            visible = static_cast<int>(specs.size());
+            ChatMessage reply;
+            reply.role = Role::kAssistant;
+            reply.content = "完成";
+            return reply;
+        };
+        const auto answer = run_agent_loop(reg, {}, complete, 2, guest);
+        assert(answer.has_value() && *answer == "完成");
+        assert(visible == 1);
+    }
+
     return 0;
 }

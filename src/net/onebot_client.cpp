@@ -413,7 +413,9 @@ ImageFetchResult OnebotClient::fetch_quoted_images(std::int64_t message_id) cons
 
 std::vector<GroupMessage> OnebotClient::fetch_group_messages(std::int64_t group_id, int count,
                                                              std::int64_t anchor_message_id,
-                                                             bool reverse_order) const {
+                                                             bool reverse_order,
+                                                             bool* request_ok) const {
+    if (request_ok != nullptr) *request_ok = false;
     std::vector<GroupMessage> out;
     if (group_id <= 0 || count <= 0 || http_url_.empty()) return out;
     if (count > 500) count = 500;
@@ -431,6 +433,7 @@ std::vector<GroupMessage> OnebotClient::fetch_group_messages(std::int64_t group_
     if (!resp) return out;
     const auto data = parse_action_data(*resp);
     if (!data || !data->is_object()) return out;
+    if (request_ok != nullptr) *request_ok = true;
     try {
         const auto it = data->find(onebot_keys::kMessages);
         if (it == data->end() || !it->is_array()) return out;

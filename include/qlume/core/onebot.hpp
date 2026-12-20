@@ -91,8 +91,11 @@ struct ReplySegment {
 // 表情标记作为原子单元不被切断，纯文本按 limit 沿 UTF-8/标点边界分片。
 std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit);
 
-// AI 回复是否请求静默（整条等于 [[noreply]] / [[no_reply]]）
+// AI 回复是否请求静默（包含 [[noreply]] / [[no_reply]] 即静默）
 bool is_noreply(const std::string& reply);
+
+// 从回复文本中剥离 [[noreply]] / [[no_reply]] 标记（保留其余内容）
+std::string strip_noreply_markers(const std::string& reply);
 
 // 按 [[split]] 把回复拆成多个气泡，最多 max_bubbles 个（超出合并到最后一个）
 std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles);

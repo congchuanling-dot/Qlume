@@ -8,8 +8,15 @@
   "ai": {
     "api_base": "https://ark.cn-beijing.volces.com/api/v3",
     "api_key_env": "ARK_API_KEY",
-    "model": "doubao-seed-2-1-lite-260915"
+    "model": "doubao-seed-2-1-lite-260915",
+    "timeout_ms": 60000,
+    "max_retries": 2
   },
+  "owner_qq": [],
+  "full_access_qq": [],
+  "allowed_groups": [],
+  "allowed_users": [],
+  "ignored_users": [],
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,
   "split_chars": 1800,
@@ -23,6 +30,8 @@
   "user_context_before_seconds": 300,
   "group_history_backfill_count": 100,
   "send_timeout_ms": 10000,
+  "bubble_interval_ms": 400,
+  "shutdown_wait_ms": 30000,
   "agent_max_tool_rounds": 4,
   "web_search": {
     "enabled": false,

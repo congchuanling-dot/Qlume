@@ -480,6 +480,7 @@ void WebSearchClient::register_tools(ToolRegistry& registry) const {
     if (!available()) return;
     ToolSpec spec;
     spec.name = "web_search";
+    spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "联网搜索互联网获取最新信息。需要实时信息或你不确定的事实时调用；"
         "query 是搜索关键词，count 是返回结果数（1-10）。回答时请汇总结果并给出来源链接。";

@@ -104,13 +104,24 @@ int main() {
         for (const auto& m : msgs) assert(!m.empty());
     }
 
-    // ---- is_noreply / split_bubbles ----
+    // ---- is_noreply / strip_noreply_markers / split_bubbles ----
     {
         assert(qlume::is_noreply("[[noreply]]"));
         assert(qlume::is_noreply("  [[noreply]] \n"));
         assert(qlume::is_noreply("[[NO_REPLY]]"));
-        assert(!qlume::is_noreply("你好 [[noreply]]"));
+        // 包含标记即静默（不再要求整条严格相等）
+        assert(qlume::is_noreply("你好 [[noreply]]"));
+        assert(qlume::is_noreply("好的。[[no_reply]]"));
+        assert(qlume::is_noreply("好的[[Noreply]]，不说了"));
         assert(!qlume::is_noreply(""));
+        assert(!qlume::is_noreply("普通回复"));
+
+        assert(qlume::strip_noreply_markers("[[noreply]]").empty());
+        assert(qlume::strip_noreply_markers("好的[[noreply]]").empty() == false);
+        assert(qlume::strip_noreply_markers("好的[[noreply]]") == "好的");
+        assert(qlume::strip_noreply_markers("  [[NO_REPLY]]  ") == "");
+        assert(qlume::strip_noreply_markers("a[[noreply]]b[[no_reply]]c") == "abc");
+        assert(qlume::strip_noreply_markers("正常文本") == "正常文本");
     }
     {
         const auto b = qlume::split_bubbles("a [[split]] b [[split]] c", 6);

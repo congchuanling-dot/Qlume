@@ -11,9 +11,11 @@
 #include "qlume/core/bot.hpp"
 #include "qlume/net/ai.hpp"
 
+struct sqlite3;   // 前置声明，避免头文件引入 sqlite3.h
+
 namespace qlume {
 
-// 长期记忆条目（按"人"= sender QQ 维度持久化）
+// 长期记忆条目（按"人 + 语境"维度持久化：私聊与各群互相隔离）
 struct MemoryFact {
     std::int64_t id = 0;
     std::string category;              // identity / preference / fact / event / relation / other
@@ -26,10 +28,12 @@ struct MemoryFact {
     std::int64_t last_accessed_at = 0;
 };
 
-// 短期（会话滑窗 + 滚动摘要）与长期（结构化记忆）的统一管理，带 JSON 持久化
+// 短期（会话滑窗 + 滚动摘要）与长期（结构化记忆）的统一管理。
+// 持久化使用 SQLite 增量写入（memory_sessions / memory_turns / memory_facts 表），
+// 首次启动时会兼容导入旧版 sessions.json / memory.json。
 class MemoryManager {
 public:
-    MemoryManager(std::string data_dir, int max_history);
+    MemoryManager(std::string data_dir, int max_history, std::string db_path = {});
     ~MemoryManager();
 
     MemoryManager(const MemoryManager&) = delete;
@@ -43,12 +47,17 @@ public:
     // 取出被挤出滑窗、待总结的对话（一次性取走并清空）
     std::vector<std::pair<Role, std::string>> take_evictions(const SessionKey& key);
 
-    // ---- 长期记忆 ----
-    std::vector<MemoryFact> snapshot(std::int64_t user_id) const;   // 某人的全部记忆（副本）
-    std::vector<MemoryFact> retrieve(std::int64_t user_id, const std::string& query, int top_k);
-    void add_fact(std::int64_t user_id, MemoryFact fact);
-    void update_fact(std::int64_t user_id, std::int64_t id, const std::string& content);
-    void delete_fact(std::int64_t user_id, std::int64_t id);
+    // ---- 长期记忆（scope 为空或 "private" 表示私聊；群聊使用 "group:<群号>"） ----
+    std::vector<MemoryFact> snapshot(std::int64_t user_id,
+                                     const std::string& scope = "private") const;
+    std::vector<MemoryFact> retrieve(std::int64_t user_id, const std::string& query, int top_k,
+                                     const std::string& scope = "private");
+    void add_fact(std::int64_t user_id, MemoryFact fact,
+                  const std::string& scope = "private");
+    void update_fact(std::int64_t user_id, std::int64_t id, const std::string& content,
+                     const std::string& scope = "private");
+    void delete_fact(std::int64_t user_id, std::int64_t id,
+                     const std::string& scope = "private");
 
     // ---- 对话编排（LLM 记忆处理的内聚入口） ----
     // 组装一次完整请求：persona + 群上下文 + 长期记忆 + 滚动摘要 + 近期历史 + 当前消息
@@ -62,7 +71,7 @@ public:
     void record_and_consolidate(AiClient& ai, const SessionKey& key, std::int64_t user_id,
                                 const std::string& user_text, const std::string& reply);
 
-    // ---- 持久化 ----
+    // ---- 持久化（SQLite 为增量写入；save 保留用于兼容旧调用） ----
     void load();
     void save() const;
 
@@ -73,12 +82,20 @@ private:
         std::string summary;
     };
 
+    bool open_db();
+    bool exec_sql(const char* sql);
+    void prune_turns(const std::string& scope_key);
+    void import_legacy_json();
+
     std::string data_dir_;
     int max_history_;
+    std::string db_path_;
+    sqlite3* db_ = nullptr;
 
     mutable std::mutex mutex_;
     std::unordered_map<SessionKey, SessionMemory, SessionKeyHash> sessions_;
-    std::unordered_map<std::int64_t, std::vector<MemoryFact>> facts_;
+    // key = "<user_id>|<scope>"
+    std::unordered_map<std::string, std::vector<MemoryFact>> facts_;
     std::int64_t next_fact_id_ = 1;
 };
 

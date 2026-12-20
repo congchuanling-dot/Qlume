@@ -547,6 +547,7 @@ std::string FetchUrlClient::fetch(const std::string& url) const {
 void FetchUrlClient::register_tools(ToolRegistry& registry) const {
     ToolSpec spec;
     spec.name = "fetch_url";
+    spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "抓取公网网页并提取可读文本。仅支持 http/https 公网地址，禁止内网/本机；"
         "需要了解某个链接内容时调用，回答时引用来源 URL。";

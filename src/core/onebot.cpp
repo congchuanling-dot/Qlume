@@ -383,9 +383,58 @@ std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int 
     return messages;
 }
 
+namespace {
+
+// ASCII 大小写不敏感匹配（避免 to_lower 处理多字节字符时受 locale 影响）
+bool marker_at(const std::string& text, std::size_t pos, const std::string& marker) {
+    if (pos + marker.size() > text.size()) return false;
+    for (std::size_t i = 0; i < marker.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(text[pos + i]);
+        unsigned char b = static_cast<unsigned char>(marker[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+// 查找下一个静默标记，返回位置；未找到返回 npos，并通过 len 返回标记长度
+std::size_t find_noreply_marker(const std::string& text, std::size_t start, std::size_t& len) {
+    static const char* kMarkers[] = {"[[noreply]]", "[[no_reply]]"};
+    for (std::size_t i = start; i < text.size(); ++i) {
+        for (const char* marker : kMarkers) {
+            const std::string m(marker);
+            if (marker_at(text, i, m)) {
+                len = m.size();
+                return i;
+            }
+        }
+    }
+    len = 0;
+    return std::string::npos;
+}
+
+}  // namespace
+
 bool is_noreply(const std::string& reply) {
-    const std::string t = to_lower(trim_chars(reply, " \n\r\t`\"'"));
-    return t == "[[noreply]]" || t == "[[no_reply]]";
+    std::size_t len = 0;
+    return find_noreply_marker(reply, 0, len) != std::string::npos;
+}
+
+std::string strip_noreply_markers(const std::string& reply) {
+    std::string out;
+    std::size_t cursor = 0;
+    while (cursor < reply.size()) {
+        std::size_t len = 0;
+        const std::size_t pos = find_noreply_marker(reply, cursor, len);
+        if (pos == std::string::npos) {
+            out.append(reply, cursor, std::string::npos);
+            break;
+        }
+        out.append(reply, cursor, pos - cursor);
+        cursor = pos + len;
+    }
+    return trim_chars(out, " \n\r\t`\"'");
 }
 
 std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles) {

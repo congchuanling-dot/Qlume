@@ -22,6 +22,15 @@ void ToolRegistry::register_tool(ToolSpec spec, Handler handler) {
     entries_.push_back({std::move(spec), std::move(handler)});
 }
 
+std::vector<ToolSpec> ToolRegistry::specs_for(const ToolContext& ctx) const {
+    std::vector<ToolSpec> out;
+    out.reserve(specs_.size());
+    for (const auto& spec : specs_) {
+        if (tool_allowed_for_role(ctx.role, spec.allow_guest)) out.push_back(spec);
+    }
+    return out;
+}
+
 std::string ToolRegistry::execute(const std::string& name,
                                   const std::string& arguments_json,
                                   const ToolContext& ctx) const {
@@ -33,6 +42,9 @@ std::string ToolRegistry::execute(const std::string& name,
         }
     }
     if (entry == nullptr) return "工具不存在: " + name;
+    if (!tool_allowed_for_role(ctx.role, entry->spec.allow_guest)) {
+        return "权限不足：当前身份不能使用工具 " + name;
+    }
 
     nlohmann::json args = nlohmann::json::object();
     if (!arguments_json.empty()) {
@@ -58,8 +70,9 @@ std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
                                           const CompletionFn& complete, int max_rounds,
                                           const ToolContext& ctx) {
     if (max_rounds < 1) max_rounds = 1;
+    const auto visible_specs = tools.specs_for(ctx);
     for (int round = 0; round < max_rounds; ++round) {
-        const auto reply = complete(messages, tools.specs());
+        const auto reply = complete(messages, visible_specs);
         if (!reply) return std::nullopt;
         if (reply->tool_calls.empty()) return reply->content;
 

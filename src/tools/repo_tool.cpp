@@ -418,6 +418,7 @@ void RepoScope::register_tools(ToolRegistry& registry) const {
     if (!config_.enabled) return;
     ToolSpec spec;
     spec.name = "reposcope";
+    spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "只读查询配置白名单中的本地 Git 仓库。支持 status/tree/find/search/read/log："
         "search 按文件内容查找，read 读取指定文件并带行号，path 必须是仓库内相对路径。";

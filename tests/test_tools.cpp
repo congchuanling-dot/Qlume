@@ -348,6 +348,63 @@ void test_group_history_offline() {
     std::filesystem::remove(base + "/group.db-shm", ec);
 }
 
+void test_config_loading_new_fields() {
+    std::cout << "\n########## 配置加载：权限/超时/气泡间隔 ##########\n";
+    const std::string base = "build/.test_config_cfg";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    {
+        std::ofstream(base + "/config.json") << R"({
+            "onebot": {"ws_url": "ws://127.0.0.1:3001/", "access_token": "t"},
+            "ai": {
+                "api_base": "https://example.com/v1",
+                "api_key_env": "TEST_KEY",
+                "model": "test-model",
+                "timeout_ms": 12345,
+                "max_retries": 4
+            },
+            "owner_qq": [1001, -2],
+            "full_access_qq": [1002],
+            "allowed_groups": [500],
+            "allowed_users": [3003],
+            "ignored_users": [9999],
+            "bubble_interval_ms": 350,
+            "shutdown_wait_ms": 15000
+        })";
+    }
+    {
+        const auto cfg = load_config(base + "/config.json");
+        assert(cfg.has_value());
+        assert(cfg->ai.timeout_ms == 12345);
+        assert(cfg->ai.max_retries == 4);
+        assert(cfg->owner_qq.size() == 2 && cfg->owner_qq[0] == 1001 && cfg->owner_qq[1] == -2);
+        assert(cfg->full_access_qq.size() == 1 && cfg->full_access_qq[0] == 1002);
+        assert(cfg->allowed_groups.size() == 1 && cfg->allowed_groups[0] == 500);
+        assert(cfg->allowed_users.size() == 1 && cfg->allowed_users[0] == 3003);
+        assert(cfg->ignored_users.size() == 1 && cfg->ignored_users[0] == 9999);
+        assert(cfg->bubble_interval_ms == 350);
+        assert(cfg->shutdown_wait_ms == 15000);
+    }
+    // 缺省配置：新字段全部有安全默认值，旧配置文件可直接兼容
+    {
+        std::ofstream(base + "/minimal.json") << R"({
+            "onebot": {"ws_url": "ws://127.0.0.1:3001/", "access_token": "t"},
+            "ai": {"api_base": "https://example.com/v1", "api_key_env": "K", "model": "m"}
+        })";
+        const auto cfg = load_config(base + "/minimal.json");
+        assert(cfg.has_value());
+        assert(cfg->ai.timeout_ms == 60000);
+        assert(cfg->ai.max_retries == 2);
+        assert(cfg->bubble_interval_ms == 400);
+        assert(cfg->shutdown_wait_ms == 30000);
+        assert(cfg->owner_qq.empty() && cfg->full_access_qq.empty());
+        assert(cfg->allowed_groups.empty() && cfg->allowed_users.empty());
+        assert(cfg->ignored_users.empty());
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
 void test_builtin_registration() {
     std::cout << "\n########## register_builtin_tools 注册 ##########\n";
     const std::string base = "build/.test_tools";
@@ -381,6 +438,37 @@ void test_builtin_registration() {
     assert(contains(names, "web_search"));
     assert(contains(names, "reposcope"));
     assert(contains(names, "biliscope"));
+
+    // 当前内置工具对所有可交互用户（含 guest）开放，不按 owner 身份限制
+    ToolContext guest;
+    guest.group_id = 1001;
+    guest.user_id = 3003;
+    guest.role = SenderRole::kGuest;
+    assert(reg.specs_for(guest).size() == 5);
+    // 用离线可判定的错误输入确认这些工具对 guest 不再返回“权限不足”
+    assert(!contains(reg.execute("reposcope", R"({"command":"push"})", guest), "权限不足"));
+    assert(!contains(reg.execute("fetch_url", R"({"url":"http://127.0.0.1:3000/"})", guest),
+                    "权限不足"));
+    assert(!contains(reg.execute("web_search", R"({"query":""})", guest), "权限不足"));
+    assert(!contains(reg.execute("biliscope", R"({"command":"login"})", guest), "权限不足"));
+    const auto hist = reg.execute("search_group_history", R"({"query":"天气"})", guest);
+    assert(!contains(hist, "权限不足"));
+
+    // 被拉黑的用户仍然不能使用任何工具
+    ToolContext blocked;
+    blocked.role = SenderRole::kBlocked;
+    assert(reg.specs_for(blocked).empty());
+    assert(contains(reg.execute("web_search", R"({"query":"test"})", blocked), "权限不足"));
+
+    // owner/full_access 可以看到全部工具并可执行
+    ToolContext owner;
+    owner.group_id = 1001;
+    owner.user_id = 1001;
+    owner.role = SenderRole::kOwner;
+    assert(reg.specs_for(owner).size() == 5);
+    ToolContext full;
+    full.role = SenderRole::kFullAccess;
+    assert(reg.specs_for(full).size() == 5);
 
     std::filesystem::remove_all(base, ec);
 }
@@ -537,6 +625,7 @@ int main(int argc, char** argv) {
     test_biliscope_offline();
     test_web_search_offline();
     test_group_history_offline();
+    test_config_loading_new_fields();
     test_builtin_registration();
 
     if (live) {

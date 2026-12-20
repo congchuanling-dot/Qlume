@@ -1,5 +1,6 @@
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "qlume/core/memory.hpp"
@@ -13,6 +14,8 @@ int main() {
     {
         MemoryManager m(dir, 4);   // max_history = 4
         SessionKey key{MessageType::kPrivate, 100};
+        SessionKey group_a{MessageType::kGroup, 777};
+        SessionKey group_b{MessageType::kGroup, 888};
 
         // 初始为空
         assert(m.window(key).empty());
@@ -56,7 +59,118 @@ int main() {
 
         m.delete_fact(100, id);
         assert(m.snapshot(100).empty());
+
+        // 记忆按 "人 + 群/私聊" 隔离：A 群记忆不会出现在 B 群或私聊
+        MemoryFact private_f;
+        private_f.content = "私聊里说的偏好";
+        private_f.keywords = {"私聊"};
+        m.add_fact(100, private_f, "private");
+
+        MemoryFact group_f;
+        group_f.content = "A 群里的约定";
+        group_f.keywords = {"约定"};
+        m.add_fact(100, group_f, "group:777");
+
+        assert(m.snapshot(100, "private").size() == 1);
+        assert(m.snapshot(100, "group:777").size() == 1);
+        assert(m.snapshot(100, "group:888").empty());
+        assert(m.retrieve(100, "约定", 5, "group:777").size() == 1);
+        assert(m.retrieve(100, "约定", 5, "group:888").empty());
+        // 私聊检索只会看到 private 作用域的记忆，不会串到 A 群
+        const auto private_hits = m.retrieve(100, "约定", 5, "private");
+        assert(private_hits.size() == 1);
+        assert(private_hits[0].content == "私聊里说的偏好");
+
+        // 不同会话独立滑窗
+        m.add_turn(group_a, Role::kUser, "A群消息");
+        assert(m.window(group_a).size() == 1);
+        assert(m.window(group_b).empty());
+    }
+
+    // 重新打开同一 SQLite：会话、摘要、长期记忆都应持久化
+    {
+        MemoryManager reopened(dir, 4);
+        SessionKey key{MessageType::kPrivate, 100};
+        SessionKey group_a{MessageType::kGroup, 777};
+        assert(reopened.summary(key) == "摘要A");
+        assert(static_cast<int>(reopened.window(key).size()) == 4);
+        assert(reopened.window(group_a).size() == 1);
+        assert(reopened.snapshot(100, "private").size() == 1);
+        assert(reopened.snapshot(100, "private")[0].content == "私聊里说的偏好");
+        assert(reopened.snapshot(100, "group:777").size() == 1);
+        assert(reopened.snapshot(100, "group:777")[0].content == "A 群里的约定");
+        assert(reopened.snapshot(100, "group:888").empty());
     }
     std::filesystem::remove_all(dir, ec);
+
+    // 旧版 JSON 数据首次启动自动迁移到 SQLite
+    const std::string legacy_dir = "build/.test_memory_legacy";
+    std::filesystem::remove_all(legacy_dir, ec);
+    std::filesystem::create_directories(legacy_dir, ec);
+    {
+        std::ofstream(legacy_dir + "/sessions.json") << R"({
+            "private:200": {
+                "summary": "旧摘要",
+                "history": [
+                    {"role": "user", "content": "旧问题"},
+                    {"role": "assistant", "content": "旧回答"}
+                ]
+            }
+        })";
+        std::ofstream(legacy_dir + "/memory.json") << R"({
+            "200": [{
+                "id": 7,
+                "category": "fact",
+                "content": "旧长期记忆",
+                "keywords": ["旧"],
+                "importance": 0.9,
+                "hit_count": 0,
+                "created_at": 1,
+                "updated_at": 1,
+                "last_accessed_at": 0
+            }]
+        })";
+    }
+    {
+        MemoryManager migrated(legacy_dir, 4);
+        SessionKey key{MessageType::kPrivate, 200};
+        assert(migrated.summary(key) == "旧摘要");
+        assert(migrated.window(key).size() == 2);
+        const auto facts = migrated.retrieve(200, "旧", 5, "private");
+        assert(facts.size() == 1 && facts[0].content == "旧长期记忆");
+        // 迁移后继续新增不会与旧 id 冲突
+        MemoryFact extra;
+        extra.content = "新记忆";
+        migrated.add_fact(200, extra, "private");
+        assert(migrated.snapshot(200, "private").size() == 2);
+    }
+    std::filesystem::remove_all(legacy_dir, ec);
+
+    // AI 客户端：非法地址返回错误原因；取消后立即中止
+    {
+        AiClient bad("not a url", "key", "model", 1000, 0);
+        std::string err;
+        const auto r = bad.chat({{Role::kUser, "hi", {}, {}, {}}}, &err);
+        assert(!r.has_value());
+        assert(!err.empty());
+        assert(!bad.cancelled());
+    }
+    {
+        AiClient cancelled("http://127.0.0.1:1/v1", "key", "model", 1000, 2);
+        cancelled.cancel();
+        assert(cancelled.cancelled());
+        std::string err;
+        const auto r = cancelled.chat({{Role::kUser, "hi", {}, {}, {}}}, &err);
+        assert(!r.has_value());
+        assert(err == "已取消");
+        std::string err2;
+        const auto r2 = cancelled.chat_with_tools({{Role::kUser, "hi", {}, {}, {}}}, {}, &err2);
+        assert(!r2.has_value() && err2 == "已取消");
+        std::string err3;
+        const auto r3 = cancelled.chat_stream({{Role::kUser, "hi", {}, {}, {}}}, {}, &err3);
+        assert(!r3.has_value() && err3 == "已取消");
+        cancelled.reset_cancel();
+        assert(!cancelled.cancelled());
+    }
     return 0;
 }

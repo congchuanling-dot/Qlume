@@ -73,6 +73,7 @@ std::chrono::steady_clock::time_point BotEngine::deadline_of(
 }
 
 void BotEngine::on_message(const IncomingMessage& msg) {
+    if (!running_) return;   // 已开始停止：不再接收新消息
     const auto now = Clock::now();
     const bool trigger = should_reply(msg);
     const auto urls = image_urls_of(msg);
@@ -141,14 +142,36 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     cv_.notify_one();
 }
 
-void BotEngine::stop() {
-    running_ = false;
+bool BotEngine::stop(int wait_ms) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = false;
+        queue_.clear();   // 丢弃尚未开始的任务，只等待正在执行的回调结束
+    }
     cv_.notify_all();
     work_cv_.notify_all();
     if (scheduler_.joinable()) scheduler_.join();
+
+    if (wait_ms < 0) {
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
+        return true;
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!done_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                               [this] { return active_workers_ == 0; })) {
+            return false;   // 超时：保留线程句柄供调用方取消后继续等待或强退
+        }
+    }
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
+    workers_.clear();
+    return true;
 }
 
 void BotEngine::scheduler_loop() {
@@ -164,16 +187,29 @@ void BotEngine::scheduler_loop() {
                 ++it;
                 continue;
             }
+            // 同一轮只合并同一个发送者的条目：不同人的问题分开处理，避免答非所问
+            std::int64_t target_sender = 0;
+            bool found_due = false;
+            for (const auto& e : it->second.entries) {
+                if (deadline_of(e) <= now) {
+                    target_sender = e.info.sender_id;
+                    found_due = true;
+                    break;
+                }
+            }
+            if (!found_due) {
+                ++it;
+                continue;
+            }
+
             std::vector<PendingEntry> due;
             std::vector<PendingEntry> remain;
             for (auto& e : it->second.entries) {
-                if (deadline_of(e) <= now) due.push_back(std::move(e));
-                else remain.push_back(std::move(e));
-            }
-            if (due.empty()) {
-                it->second.entries = std::move(remain);
-                ++it;
-                continue;
+                if (e.info.sender_id == target_sender && deadline_of(e) <= now) {
+                    due.push_back(std::move(e));
+                } else {
+                    remain.push_back(std::move(e));
+                }
             }
 
             MergedMessage task;
@@ -225,12 +261,13 @@ void BotEngine::scheduler_loop() {
 
 void BotEngine::worker_loop() {
     std::unique_lock<std::mutex> lock(mutex_);
-    while (running_) {
+    while (true) {
         work_cv_.wait(lock, [this] { return !running_ || !queue_.empty(); });
-        if (!running_ && queue_.empty()) break;
+        if (!running_) break;
 
         MergedMessage task = std::move(queue_.front());
         queue_.pop_front();
+        ++active_workers_;
 
         lock.unlock();
         try {
@@ -240,8 +277,10 @@ void BotEngine::worker_loop() {
         }
         lock.lock();
 
+        --active_workers_;
         busy_.erase(task.key);
-        cv_.notify_all();  // 唤醒调度线程，处理该会话期间新到达的消息
+        done_cv_.notify_all();   // 唤醒等待退出的线程
+        cv_.notify_all();        // 唤醒调度线程，处理该会话期间新到达的消息
     }
 }
 

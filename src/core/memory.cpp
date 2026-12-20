@@ -1,10 +1,13 @@
 #include "qlume/core/memory.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <optional>
+#include <string>
 
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
 #include "qlume/util/file_utils.hpp"
 #include "qlume/util/json_keys.hpp"
@@ -18,6 +21,52 @@ namespace {
 std::string session_key_str(const SessionKey& key) {
     const std::string prefix = (key.type == MessageType::kPrivate) ? "private:" : "group:";
     return prefix + std::to_string(key.peer_id);
+}
+
+bool parse_session_key(const std::string& name, SessionKey& key) {
+    try {
+        if (name.rfind("private:", 0) == 0) {
+            key.type = MessageType::kPrivate;
+            key.peer_id = std::stoll(name.substr(8));
+            return true;
+        }
+        if (name.rfind("group:", 0) == 0) {
+            key.type = MessageType::kGroup;
+            key.peer_id = std::stoll(name.substr(6));
+            return true;
+        }
+    } catch (const std::exception&) {
+    }
+    return false;
+}
+
+// 长期记忆作用域：私聊与不同群之间互相隔离
+std::string scope_of_session(const SessionKey& key, std::int64_t user_id) {
+    (void)user_id;
+    if (key.type == MessageType::kGroup) {
+        return "group:" + std::to_string(key.peer_id);
+    }
+    return "private";
+}
+
+std::string fact_map_key(std::int64_t user_id, const std::string& scope) {
+    return std::to_string(user_id) + "|" + (scope.empty() ? "private" : scope);
+}
+
+std::string normalize_scope(const std::string& scope) {
+    return scope.empty() ? "private" : scope;
+}
+
+std::string column_text(sqlite3_stmt* stmt, int index) {
+    const unsigned char* p = sqlite3_column_text(stmt, index);
+    if (p == nullptr) return {};
+    return std::string(reinterpret_cast<const char*>(p),
+                       static_cast<std::size_t>(sqlite3_column_bytes(stmt, index)));
+}
+
+void bind_text(sqlite3_stmt* stmt, int index, const std::string& value) {
+    sqlite3_bind_text(stmt, index, value.c_str(), static_cast<int>(value.size()),
+                      SQLITE_TRANSIENT);
 }
 
 // 把被挤出滑窗的旧对话压缩成滚动摘要
@@ -94,14 +143,97 @@ std::optional<Consolidation> consolidate(AiClient& ai,
 
 }  // namespace
 
-MemoryManager::MemoryManager(std::string data_dir, int max_history)
-    : data_dir_(std::move(data_dir)), max_history_(max_history < 1 ? 20 : max_history) {
+MemoryManager::MemoryManager(std::string data_dir, int max_history, std::string db_path)
+    : data_dir_(std::move(data_dir)), max_history_(max_history < 1 ? 20 : max_history),
+      db_path_(std::move(db_path)) {
     ensure_directory(data_dir_);
+    if (db_path_.empty()) db_path_ = data_dir_ + "/memory.db";
+    open_db();
     load();
 }
 
 MemoryManager::~MemoryManager() {
-    save();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ != nullptr) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
+
+bool MemoryManager::exec_sql(const char* sql) {
+    if (db_ == nullptr) return false;
+    char* err = nullptr;
+    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
+    if (err != nullptr) sqlite3_free(err);
+    return rc == SQLITE_OK;
+}
+
+bool MemoryManager::open_db() {
+    if (db_path_ != ":memory:" && db_path_.rfind("file:", 0) != 0) {
+        const std::filesystem::path p(db_path_);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
+    }
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
+    if (sqlite3_open_v2(db_path_.c_str(), &db_, flags, nullptr) != SQLITE_OK) {
+        if (db_ != nullptr) {
+            sqlite3_close(db_);
+            db_ = nullptr;
+        }
+        return false;
+    }
+    if (!exec_sql("PRAGMA journal_mode=WAL;") ||
+        !exec_sql("PRAGMA synchronous=NORMAL;") ||
+        !exec_sql("PRAGMA busy_timeout=5000;") ||
+        !exec_sql("CREATE TABLE IF NOT EXISTS memory_sessions ("
+                  "  scope_key TEXT PRIMARY KEY,"
+                  "  summary   TEXT NOT NULL DEFAULT ''"
+                  ");") ||
+        !exec_sql("CREATE TABLE IF NOT EXISTS memory_turns ("
+                  "  id        INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  "  scope_key TEXT NOT NULL,"
+                  "  role      TEXT NOT NULL,"
+                  "  content   TEXT NOT NULL,"
+                  "  created_at INTEGER NOT NULL"
+                  ");") ||
+        !exec_sql("CREATE INDEX IF NOT EXISTS idx_memory_turns_scope "
+                  "ON memory_turns(scope_key, id);") ||
+        !exec_sql("CREATE TABLE IF NOT EXISTS memory_facts ("
+                  "  id               INTEGER PRIMARY KEY,"
+                  "  user_id          INTEGER NOT NULL,"
+                  "  scope            TEXT NOT NULL DEFAULT 'private',"
+                  "  category         TEXT NOT NULL DEFAULT '',"
+                  "  content          TEXT NOT NULL DEFAULT '',"
+                  "  keywords_json    TEXT NOT NULL DEFAULT '[]',"
+                  "  importance       REAL NOT NULL DEFAULT 0.5,"
+                  "  hit_count        INTEGER NOT NULL DEFAULT 0,"
+                  "  created_at       INTEGER NOT NULL DEFAULT 0,"
+                  "  updated_at       INTEGER NOT NULL DEFAULT 0,"
+                  "  last_accessed_at INTEGER NOT NULL DEFAULT 0"
+                  ");") ||
+        !exec_sql("CREATE INDEX IF NOT EXISTS idx_memory_facts_user_scope "
+                  "ON memory_facts(user_id, scope);")) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void MemoryManager::prune_turns(const std::string& scope_key) {
+    if (db_ == nullptr) return;
+    static constexpr const char* kSql =
+        "DELETE FROM memory_turns WHERE scope_key = ? AND id NOT IN "
+        "(SELECT id FROM memory_turns WHERE scope_key = ? ORDER BY id DESC LIMIT ?);";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) return;
+    bind_text(stmt, 1, scope_key);
+    bind_text(stmt, 2, scope_key);
+    sqlite3_bind_int(stmt, 3, max_history_);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
 }
 
 void MemoryManager::add_turn(const SessionKey& key, Role role, const std::string& content) {
@@ -112,6 +244,21 @@ void MemoryManager::add_turn(const SessionKey& key, Role role, const std::string
         const auto front = sess.history.front();
         sess.evictions.push_back({front.role, front.content});
         sess.history.pop_front();
+    }
+    if (db_ != nullptr) {
+        const std::string sk = session_key_str(key);
+        static constexpr const char* kSql =
+            "INSERT INTO memory_turns(scope_key, role, content, created_at) VALUES(?, ?, ?, ?);";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            bind_text(stmt, 1, sk);
+            bind_text(stmt, 2, role_to_string(role));
+            bind_text(stmt, 3, content);
+            sqlite3_bind_int64(stmt, 4, now_epoch_seconds());
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+        prune_turns(sk);
     }
 }
 
@@ -131,6 +278,17 @@ std::string MemoryManager::summary(const SessionKey& key) const {
 void MemoryManager::set_summary(const SessionKey& key, const std::string& s) {
     std::lock_guard<std::mutex> lock(mutex_);
     sessions_[key].summary = s;
+    if (db_ != nullptr) {
+        static constexpr const char* kSql =
+            "INSERT OR REPLACE INTO memory_sessions(scope_key, summary) VALUES(?, ?);";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            bind_text(stmt, 1, session_key_str(key));
+            bind_text(stmt, 2, s);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+    }
 }
 
 std::vector<std::pair<Role, std::string>> MemoryManager::take_evictions(const SessionKey& key) {
@@ -141,17 +299,21 @@ std::vector<std::pair<Role, std::string>> MemoryManager::take_evictions(const Se
     return out;
 }
 
-std::vector<MemoryFact> MemoryManager::snapshot(std::int64_t user_id) const {
+std::vector<MemoryFact> MemoryManager::snapshot(std::int64_t user_id,
+                                                const std::string& scope) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = facts_.find(user_id);
+    const auto it = facts_.find(fact_map_key(user_id, normalize_scope(scope)));
     if (it == facts_.end()) return {};
     return it->second;
 }
 
 std::vector<MemoryFact> MemoryManager::retrieve(std::int64_t user_id, const std::string& query,
-                                                int top_k) {
+                                                int top_k, const std::string& scope) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto& list = facts_[user_id];
+    const std::string key = fact_map_key(user_id, normalize_scope(scope));
+    auto it = facts_.find(key);
+    if (it == facts_.end()) return {};
+    auto& list = it->second;
     if (list.empty()) return {};
 
     const std::int64_t now = now_epoch_seconds();
@@ -180,11 +342,23 @@ std::vector<MemoryFact> MemoryManager::retrieve(std::int64_t user_id, const std:
         list[idx].hit_count += 1;
         list[idx].last_accessed_at = now;
         out.push_back(list[idx]);
+        if (db_ != nullptr) {
+            static constexpr const char* kUpdate =
+                "UPDATE memory_facts SET hit_count = ?, last_accessed_at = ? WHERE id = ?;";
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, kUpdate, -1, &stmt, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int(stmt, 1, list[idx].hit_count);
+                sqlite3_bind_int64(stmt, 2, now);
+                sqlite3_bind_int64(stmt, 3, list[idx].id);
+                sqlite3_step(stmt);
+                sqlite3_finalize(stmt);
+            }
+        }
     }
     return out;
 }
 
-void MemoryManager::add_fact(std::int64_t user_id, MemoryFact fact) {
+void MemoryManager::add_fact(std::int64_t user_id, MemoryFact fact, const std::string& scope) {
     std::lock_guard<std::mutex> lock(mutex_);
     fact.id = next_fact_id_++;
     const std::int64_t now = now_epoch_seconds();
@@ -192,38 +366,89 @@ void MemoryManager::add_fact(std::int64_t user_id, MemoryFact fact) {
     fact.updated_at = now;
     fact.last_accessed_at = 0;
     fact.hit_count = 0;
-    facts_[user_id].push_back(std::move(fact));
+    const std::string sc = normalize_scope(scope);
+    facts_[fact_map_key(user_id, sc)].push_back(fact);
+    if (db_ != nullptr) {
+        static constexpr const char* kSql =
+            "INSERT INTO memory_facts(id, user_id, scope, category, content, keywords_json, "
+            "importance, hit_count, created_at, updated_at, last_accessed_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, fact.id);
+            sqlite3_bind_int64(stmt, 2, user_id);
+            bind_text(stmt, 3, sc);
+            bind_text(stmt, 4, fact.category);
+            bind_text(stmt, 5, fact.content);
+            bind_text(stmt, 6, nlohmann::json(fact.keywords).dump());
+            sqlite3_bind_double(stmt, 7, fact.importance);
+            sqlite3_bind_int(stmt, 8, fact.hit_count);
+            sqlite3_bind_int64(stmt, 9, fact.created_at);
+            sqlite3_bind_int64(stmt, 10, fact.updated_at);
+            sqlite3_bind_int64(stmt, 11, fact.last_accessed_at);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+    }
 }
 
-void MemoryManager::update_fact(std::int64_t user_id, std::int64_t id, const std::string& content) {
+void MemoryManager::update_fact(std::int64_t user_id, std::int64_t id,
+                                const std::string& content, const std::string& scope) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = facts_.find(user_id);
+    const std::string sc = normalize_scope(scope);
+    const auto it = facts_.find(fact_map_key(user_id, sc));
     if (it == facts_.end()) return;
     for (auto& f : it->second) {
         if (f.id == id) {
             f.content = content;
             f.updated_at = now_epoch_seconds();
+            if (db_ != nullptr) {
+                static constexpr const char* kSql =
+                    "UPDATE memory_facts SET content = ?, updated_at = ? "
+                    "WHERE id = ? AND user_id = ? AND scope = ?;";
+                sqlite3_stmt* stmt = nullptr;
+                if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+                    bind_text(stmt, 1, content);
+                    sqlite3_bind_int64(stmt, 2, f.updated_at);
+                    sqlite3_bind_int64(stmt, 3, id);
+                    sqlite3_bind_int64(stmt, 4, user_id);
+                    bind_text(stmt, 5, sc);
+                    sqlite3_step(stmt);
+                    sqlite3_finalize(stmt);
+                }
+            }
             return;
         }
     }
 }
 
-void MemoryManager::delete_fact(std::int64_t user_id, std::int64_t id) {
+void MemoryManager::delete_fact(std::int64_t user_id, std::int64_t id,
+                                const std::string& scope) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = facts_.find(user_id);
-    if (it == facts_.end()) return;
-    auto& list = it->second;
-    list.erase(std::remove_if(list.begin(), list.end(),
-                              [id](const MemoryFact& f) { return f.id == id; }),
-               list.end());
+    const std::string sc = normalize_scope(scope);
+    const auto it = facts_.find(fact_map_key(user_id, sc));
+    if (it != facts_.end()) {
+        auto& list = it->second;
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [id](const MemoryFact& f) { return f.id == id; }),
+                   list.end());
+    }
+    if (db_ != nullptr) {
+        static constexpr const char* kSql =
+            "DELETE FROM memory_facts WHERE id = ? AND user_id = ? AND scope = ?;";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, id);
+            sqlite3_bind_int64(stmt, 2, user_id);
+            bind_text(stmt, 3, sc);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+    }
 }
 
-void MemoryManager::load() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sessions_.clear();
-    facts_.clear();
-    next_fact_id_ = 1;
-
+void MemoryManager::import_legacy_json() {
+    // 旧版 sessions.json
     {
         std::ifstream in(data_dir_ + "/sessions.json");
         if (in) {
@@ -231,23 +456,48 @@ void MemoryManager::load() {
                 const auto j = nlohmann::json::parse(in);
                 for (auto it = j.begin(); it != j.end(); ++it) {
                     SessionKey key;
-                    const std::string& name = it.key();
-                    if (name.rfind("private:", 0) == 0) {
-                        key.type = MessageType::kPrivate;
-                        key.peer_id = std::stoll(name.substr(8));
-                    } else if (name.rfind("group:", 0) == 0) {
-                        key.type = MessageType::kGroup;
-                        key.peer_id = std::stoll(name.substr(6));
-                    } else {
-                        continue;
-                    }
+                    if (!parse_session_key(it.key(), key)) continue;
                     SessionMemory sm;
                     sm.summary = it.value().value(memory_keys::kSummary, "");
-                    for (const auto& m : it.value().value(memory_keys::kHistory, nlohmann::json::array())) {
-                        sm.history.push_back({role_from_string(m.value(memory_keys::kRole, "user")),
-                                              m.value(memory_keys::kContent, "")});
+                    int turn_no = 0;
+                    for (const auto& m :
+                         it.value().value(memory_keys::kHistory, nlohmann::json::array())) {
+                        sm.history.push_back(
+                            {role_from_string(m.value(memory_keys::kRole, "user")),
+                             m.value(memory_keys::kContent, "")});
+                        if (db_ != nullptr) {
+                            static constexpr const char* kSql =
+                                "INSERT INTO memory_turns(scope_key, role, content, created_at) "
+                                "VALUES(?, ?, ?, ?);";
+                            sqlite3_stmt* stmt = nullptr;
+                            if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+                                bind_text(stmt, 1, session_key_str(key));
+                                bind_text(stmt, 2, m.value(memory_keys::kRole, "user"));
+                                bind_text(stmt, 3, m.value(memory_keys::kContent, ""));
+                                sqlite3_bind_int64(stmt, 4, now_epoch_seconds() + turn_no);
+                                sqlite3_step(stmt);
+                                sqlite3_finalize(stmt);
+                            }
+                        }
+                        ++turn_no;
+                    }
+                    while (static_cast<int>(sm.history.size()) > max_history_) {
+                        sm.history.pop_front();
+                    }
+                    if (!sm.summary.empty() && db_ != nullptr) {
+                        static constexpr const char* kSql =
+                            "INSERT OR REPLACE INTO memory_sessions(scope_key, summary) "
+                            "VALUES(?, ?);";
+                        sqlite3_stmt* stmt = nullptr;
+                        if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+                            bind_text(stmt, 1, session_key_str(key));
+                            bind_text(stmt, 2, sm.summary);
+                            sqlite3_step(stmt);
+                            sqlite3_finalize(stmt);
+                        }
                     }
                     sessions_[key] = std::move(sm);
+                    prune_turns(session_key_str(key));
                 }
             } catch (const nlohmann::json::exception&) {
             } catch (const std::exception&) {
@@ -255,6 +505,7 @@ void MemoryManager::load() {
         }
     }
 
+    // 旧版 memory.json（按用户存储，迁移到 private 作用域）
     {
         std::ifstream in(data_dir_ + "/memory.json");
         if (in) {
@@ -268,16 +519,40 @@ void MemoryManager::load() {
                         fact.id = f.value(memory_keys::kId, std::int64_t{0});
                         fact.category = f.value(memory_keys::kCategory, "");
                         fact.content = f.value(memory_keys::kContent, "");
-                        fact.keywords = f.value(memory_keys::kKeywords, std::vector<std::string>{});
+                        fact.keywords =
+                            f.value(memory_keys::kKeywords, std::vector<std::string>{});
                         fact.importance = f.value(memory_keys::kImportance, 0.5);
                         fact.hit_count = f.value(memory_keys::kHitCount, 0);
                         fact.created_at = f.value(memory_keys::kCreatedAt, std::int64_t{0});
                         fact.updated_at = f.value(memory_keys::kUpdatedAt, std::int64_t{0});
-                        fact.last_accessed_at = f.value(memory_keys::kLastAccessedAt, std::int64_t{0});
+                        fact.last_accessed_at =
+                            f.value(memory_keys::kLastAccessedAt, std::int64_t{0});
                         next_fact_id_ = std::max(next_fact_id_, fact.id + 1);
+                        if (db_ != nullptr && fact.id > 0) {
+                            static constexpr const char* kSql =
+                                "INSERT OR REPLACE INTO memory_facts(id, user_id, scope, category, "
+                                "content, keywords_json, importance, hit_count, created_at, "
+                                "updated_at, last_accessed_at) "
+                                "VALUES(?, ?, 'private', ?, ?, ?, ?, ?, ?, ?, ?);";
+                            sqlite3_stmt* stmt = nullptr;
+                            if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) == SQLITE_OK) {
+                                sqlite3_bind_int64(stmt, 1, fact.id);
+                                sqlite3_bind_int64(stmt, 2, uid);
+                                bind_text(stmt, 3, fact.category);
+                                bind_text(stmt, 4, fact.content);
+                                bind_text(stmt, 5, nlohmann::json(fact.keywords).dump());
+                                sqlite3_bind_double(stmt, 6, fact.importance);
+                                sqlite3_bind_int(stmt, 7, fact.hit_count);
+                                sqlite3_bind_int64(stmt, 8, fact.created_at);
+                                sqlite3_bind_int64(stmt, 9, fact.updated_at);
+                                sqlite3_bind_int64(stmt, 10, fact.last_accessed_at);
+                                sqlite3_step(stmt);
+                                sqlite3_finalize(stmt);
+                            }
+                        }
                         list.push_back(std::move(fact));
                     }
-                    facts_[uid] = std::move(list);
+                    facts_[fact_map_key(uid, "private")] = std::move(list);
                 }
             } catch (const nlohmann::json::exception&) {
             } catch (const std::exception&) {
@@ -286,43 +561,92 @@ void MemoryManager::load() {
     }
 }
 
-void MemoryManager::save() const {
+void MemoryManager::load() {
     std::lock_guard<std::mutex> lock(mutex_);
-    ensure_directory(data_dir_);
+    sessions_.clear();
+    facts_.clear();
+    next_fact_id_ = 1;
+    if (db_ == nullptr) return;
 
+    // 读取会话摘要
     {
-        nlohmann::json j = nlohmann::json::object();
-        for (const auto& kv : sessions_) {
-            nlohmann::json entry;
-            entry[memory_keys::kSummary] = kv.second.summary;
-            for (const auto& m : kv.second.history) {
-                entry[memory_keys::kHistory].push_back({{memory_keys::kRole, role_to_string(m.role)},
-                                            {memory_keys::kContent, m.content}});
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT scope_key, summary FROM memory_sessions;", -1, &stmt,
+                               nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                SessionKey key;
+                if (!parse_session_key(column_text(stmt, 0), key)) continue;
+                sessions_[key].summary = column_text(stmt, 1);
             }
-            j[session_key_str(kv.first)] = std::move(entry);
+            sqlite3_finalize(stmt);
         }
-        atomic_write_file(data_dir_ + "/sessions.json", j.dump(2));
     }
 
+    // 读取最近对话（按 scope 保留最后 max_history 条）
     {
-        nlohmann::json j = nlohmann::json::object();
-        for (const auto& kv : facts_) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& f : kv.second) {
-                arr.push_back({{memory_keys::kId, f.id},
-                               {memory_keys::kCategory, f.category},
-                               {memory_keys::kContent, f.content},
-                               {memory_keys::kKeywords, f.keywords},
-                               {memory_keys::kImportance, f.importance},
-                               {memory_keys::kHitCount, f.hit_count},
-                               {memory_keys::kCreatedAt, f.created_at},
-                               {memory_keys::kUpdatedAt, f.updated_at},
-                               {memory_keys::kLastAccessedAt, f.last_accessed_at}});
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                               "SELECT scope_key, role, content FROM memory_turns "
+                               "ORDER BY id ASC;",
+                               -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                SessionKey key;
+                if (!parse_session_key(column_text(stmt, 0), key)) continue;
+                auto& sess = sessions_[key];
+                sess.history.push_back(
+                    {role_from_string(column_text(stmt, 1)), column_text(stmt, 2)});
+                while (static_cast<int>(sess.history.size()) > max_history_) {
+                    sess.history.pop_front();
+                }
             }
-            j[std::to_string(kv.first)] = std::move(arr);
+            sqlite3_finalize(stmt);
         }
-        atomic_write_file(data_dir_ + "/memory.json", j.dump(2));
     }
+
+    // 读取长期记忆
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                               "SELECT id, user_id, scope, category, content, keywords_json, "
+                               "importance, hit_count, created_at, updated_at, last_accessed_at "
+                               "FROM memory_facts ORDER BY id ASC;",
+                               -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                MemoryFact fact;
+                fact.id = sqlite3_column_int64(stmt, 0);
+                const std::int64_t uid = sqlite3_column_int64(stmt, 1);
+                const std::string scope = normalize_scope(column_text(stmt, 2));
+                fact.category = column_text(stmt, 3);
+                fact.content = column_text(stmt, 4);
+                try {
+                    const auto kw = nlohmann::json::parse(column_text(stmt, 5));
+                    if (kw.is_array()) {
+                        for (const auto& item : kw) {
+                            if (item.is_string()) fact.keywords.push_back(item.get<std::string>());
+                        }
+                    }
+                } catch (const nlohmann::json::exception&) {
+                }
+                fact.importance = sqlite3_column_double(stmt, 6);
+                fact.hit_count = sqlite3_column_int(stmt, 7);
+                fact.created_at = sqlite3_column_int64(stmt, 8);
+                fact.updated_at = sqlite3_column_int64(stmt, 9);
+                fact.last_accessed_at = sqlite3_column_int64(stmt, 10);
+                next_fact_id_ = std::max(next_fact_id_, fact.id + 1);
+                facts_[fact_map_key(uid, scope)].push_back(std::move(fact));
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    // SQLite 里还没有任何数据时，兼容导入旧版 JSON 文件
+    if (sessions_.empty() && facts_.empty()) {
+        import_legacy_json();
+    }
+}
+
+void MemoryManager::save() const {
+    // 所有变更已增量写入 SQLite；保留该方法用于兼容旧调用
 }
 
 std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const SessionKey& key,
@@ -337,7 +661,7 @@ std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const
         messages.push_back({Role::kSystem, "群聊信息：\n" + group_context});
     }
 
-    const auto facts = retrieve(user_id, text, 5);
+    const auto facts = retrieve(user_id, text, 5, scope_of_session(key, user_id));
     if (!facts.empty()) {
         std::string mem = "你关于这个用户的长期记忆：\n";
         for (const auto& f : facts) mem += "- " + f.content + "\n";
@@ -376,11 +700,12 @@ void MemoryManager::record_and_consolidate(AiClient& ai, const SessionKey& key,
     const auto new_summary = summarize(ai, summary(key), turns_text);
     if (new_summary) set_summary(key, *new_summary);
 
-    const auto result = consolidate(ai, snapshot(user_id), turns_text);
+    const std::string scope = scope_of_session(key, user_id);
+    const auto result = consolidate(ai, snapshot(user_id, scope), turns_text);
     if (!result) return;
-    for (const auto& f : result->add) add_fact(user_id, f);
-    for (const auto& [id, content] : result->update) update_fact(user_id, id, content);
-    for (const auto id : result->remove) delete_fact(user_id, id);
+    for (const auto& f : result->add) add_fact(user_id, f, scope);
+    for (const auto& [id, content] : result->update) update_fact(user_id, id, content, scope);
+    for (const auto id : result->remove) delete_fact(user_id, id, scope);
 }
 
 }  // namespace qlume

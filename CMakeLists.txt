@@ -30,6 +30,8 @@ add_library(qlume_util STATIC
     src/util/http_utils.cpp
     src/util/process_utils.cpp
     src/util/validation_utils.cpp
+    src/core/policy.cpp
+    src/core/backfill.cpp
 )
 target_include_directories(qlume_util PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
@@ -116,9 +118,10 @@ endforeach()
 target_link_libraries(qlume PRIVATE qlume_tools winhttp ws2_32 qlume_sqlite qlume_util)
 target_link_libraries(test_onebot PRIVATE qlume_util)
 target_link_libraries(test_bot PRIVATE qlume_util)
-target_link_libraries(test_memory PRIVATE winhttp qlume_util)
+target_link_libraries(test_memory PRIVATE winhttp qlume_sqlite qlume_util)
 target_link_libraries(test_group_store PRIVATE qlume_sqlite qlume_util)
 target_link_libraries(test_util PRIVATE qlume_util winhttp)
+target_link_libraries(test_agent PRIVATE qlume_util)
 target_link_libraries(test_tools PRIVATE qlume_tools)
 
 # 语言服务默认从源文件目录向上找 compile_commands.json，复制一份到项目根目录

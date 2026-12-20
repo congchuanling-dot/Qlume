@@ -86,8 +86,10 @@ public:
     // 收到一条消息后的入口：触发判定 + 写入/续接防抖缓冲
     void on_message(const IncomingMessage& msg);
 
-    // 停止调度线程与 Worker 池
-    void stop();
+    // 停止调度线程与 Worker 池。
+    // wait_ms < 0 时等待所有在途任务结束；否则最多等待 wait_ms 毫秒。
+    // 返回 true 表示线程已全部 join；false 表示超时仍在执行在途任务。
+    bool stop(int wait_ms = -1);
 
     // 纯函数，便于单元测试
     static bool should_reply(const IncomingMessage& msg);
@@ -121,6 +123,7 @@ private:
     mutable std::mutex mutex_;      // mutable：供 const 方法加锁
     std::condition_variable cv_;       // 调度线程等待
     std::condition_variable work_cv_;  // Worker 等待任务
+    std::condition_variable done_cv_;  // 停止时等待在途任务结束
 
     std::unordered_map<SessionKey, Pending, SessionKeyHash> pending_;  // 防抖缓冲
     std::deque<MergedMessage> queue_;    // 待执行的合并任务
@@ -129,6 +132,7 @@ private:
     std::thread scheduler_;
     std::vector<std::thread> workers_;
     std::atomic<bool> running_{false};
+    int active_workers_ = 0;   // 正在执行回调的 Worker 数（持 mutex_ 访问）
     MergeCallback on_merge_;
 };
 

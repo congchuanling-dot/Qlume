@@ -1,11 +1,30 @@
 #include "qlume/config.hpp"
 
+#include <string>
+#include <vector>
+
 #include <nlohmann/json.hpp>
 
 #include "qlume/util/file_utils.hpp"
 #include "qlume/util/json_keys.hpp"
+#include "qlume/util/json_utils.hpp"
 
 namespace qlume {
+
+namespace {
+
+std::vector<std::int64_t> read_i64_array(const nlohmann::json& j, const char* key) {
+    std::vector<std::int64_t> out;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_array()) return out;
+    for (const auto& item : *it) {
+        const std::int64_t v = json_to_i64(item);
+        if (v != 0) out.push_back(v);
+    }
+    return out;
+}
+
+}  // namespace
 
 std::optional<AppConfig> load_config(const std::string& path) {
     const auto text = read_file_text(path);
@@ -25,6 +44,13 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.ai.api_base = ai.at(config_keys::kApiBase).get<std::string>();
         cfg.ai.api_key_env = ai.at(config_keys::kApiKeyEnv).get<std::string>();
         cfg.ai.model = ai.at(config_keys::kModel).get<std::string>();
+        cfg.ai.timeout_ms = ai.value(config_keys::kTimeoutMs, 60000);
+        cfg.ai.max_retries = ai.value(config_keys::kMaxRetries, 2);
+        cfg.owner_qq = read_i64_array(j, config_keys::kOwnerQq);
+        cfg.full_access_qq = read_i64_array(j, config_keys::kFullAccessQq);
+        cfg.allowed_groups = read_i64_array(j, config_keys::kAllowedGroups);
+        cfg.allowed_users = read_i64_array(j, config_keys::kAllowedUsers);
+        cfg.ignored_users = read_i64_array(j, config_keys::kIgnoredUsers);
         cfg.debounce_ms = j.value(config_keys::kDebounceMs, 2000);
         cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 7000);
         cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
@@ -39,6 +65,8 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.group_history_backfill_count =
             j.value(config_keys::kGroupHistoryBackfillCount, 100);
         cfg.send_timeout_ms = j.value(config_keys::kSendTimeoutMs, 10000);
+        cfg.bubble_interval_ms = j.value(config_keys::kBubbleIntervalMs, 400);
+        cfg.shutdown_wait_ms = j.value(config_keys::kShutdownWaitMs, 30000);
         cfg.agent_max_tool_rounds = j.value(config_keys::kAgentMaxToolRounds, 4);
         const auto ws_it = j.find(config_keys::kWebSearch);
         if (ws_it != j.end() && ws_it->is_object()) {

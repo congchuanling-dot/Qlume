@@ -13,6 +13,7 @@ namespace qlume {
 void register_group_history_tool(ToolRegistry& registry, const GroupStore& store) {
     ToolSpec spec;
     spec.name = "search_group_history";
+    spec.allow_guest = true;   // 只读且按当前群作用域查询，允许普通群友使用
     spec.description =
         "搜索当前 QQ 群的历史消息，按时间倒序返回（最新在前）。"
         "仅在群聊中可用；回答时结合消息时间、发送者和身份说明。";

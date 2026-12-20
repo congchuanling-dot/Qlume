@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace qlume {
 
@@ -17,6 +19,8 @@ struct AiConfig {
     std::string api_base;
     std::string api_key_env;
     std::string model;
+    int timeout_ms = 60000;   // 单次读写超时（毫秒）
+    int max_retries = 2;      // 网络错误/429/5xx 时的重试次数
 };
 
 // 联网搜索工具配置（Agent Tool 模式，不再依赖模型厂商的 web_search_options）
@@ -75,7 +79,15 @@ struct AppConfig {
     // 群历史回填条数（0 表示不回填）
     int group_history_backfill_count = 100;
     int send_timeout_ms = 10000;        // 单条消息发送等待回执超时
+    int bubble_interval_ms = 400;       // 连续气泡之间的停顿（毫秒）
+    int shutdown_wait_ms = 30000;       // 退出时等待在途任务的时限（毫秒）
     int agent_max_tool_rounds = 4;      // Agent 工具调用最大轮数
+    // 权限与白名单：owner/full_access 可用全部工具；guest 只能做本群只读查询
+    std::vector<std::int64_t> owner_qq;
+    std::vector<std::int64_t> full_access_qq;
+    std::vector<std::int64_t> allowed_groups;   // 非空时只处理这些群
+    std::vector<std::int64_t> allowed_users;    // 非空时私聊只允许这些用户（owner/full 除外）
+    std::vector<std::int64_t> ignored_users;    // 静默忽略这些用户
     WebSearchConfig web_search;         // 联网搜索工具
     FetchUrlConfig fetch_url;           // 安全网页抓取工具
     ReposcopeConfig reposcope;          // Git 仓库只读查询工具

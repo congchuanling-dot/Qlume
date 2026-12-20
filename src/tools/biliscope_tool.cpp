@@ -391,6 +391,7 @@ void BiliScope::register_tools(ToolRegistry& registry) const {
     if (!config_.enabled) return;
     ToolSpec spec;
     spec.name = "biliscope";
+    spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "通过外部 bili CLI 只读查询 Bilibili 公开信息。"
         "video 查询视频信息/字幕/评论摘要（target 为 BV/av/视频链接），"

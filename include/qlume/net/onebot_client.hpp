@@ -69,9 +69,11 @@ public:
     // 拉取群消息历史（get_group_msg_history）。
     // anchor_message_id 为 0 时从最新消息开始；非 0 时以其为锚点翻页，
     // reverse_order=true 返回锚点及更旧消息，false 返回锚点及更新消息。
+    // request_ok 非空时回写本次请求是否成功拿到合法响应（用于区分“无历史”与“网络失败”）
     std::vector<GroupMessage> fetch_group_messages(std::int64_t group_id, int count,
                                                    std::int64_t anchor_message_id = 0,
-                                                   bool reverse_order = true) const;
+                                                   bool reverse_order = true,
+                                                   bool* request_ok = nullptr) const;
 
     // 查询群成员信息（带 TTL 缓存，供 sender.role 缺失时兜底）
     std::optional<MemberInfo> fetch_member_info(std::int64_t group_id,

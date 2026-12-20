@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "qlume/core/policy.hpp"
 #include "qlume/net/ai.hpp"
 
 namespace qlume {
@@ -16,6 +17,7 @@ namespace qlume {
 struct ToolContext {
     std::int64_t group_id = 0;   // 群聊时为群号；私聊为 0
     std::int64_t user_id = 0;    // 当前提问者 QQ
+    SenderRole role = SenderRole::kOwner;   // 默认 owner 兼容单测/未指定身份
 };
 
 // 工具注册表：统一管理 ToolSpec 与执行函数，供 Agent 循环调用
@@ -27,8 +29,11 @@ public:
     void register_tool(ToolSpec spec, Handler handler);
     bool empty() const { return entries_.empty(); }
     const std::vector<ToolSpec>& specs() const { return specs_; }
+    // 按当前发送者权限过滤后提供给模型的工具列表
+    std::vector<ToolSpec> specs_for(const ToolContext& ctx) const;
 
-    // 执行工具：解析 JSON 参数并调用处理器；任何错误都以字符串形式返回给模型
+    // 执行工具：解析 JSON 参数并调用处理器；任何错误都以字符串形式返回给模型。
+    // 发送者权限不足时直接拒绝，不执行处理器。
     std::string execute(const std::string& name, const std::string& arguments_json,
                         const ToolContext& ctx = {}) const;
 

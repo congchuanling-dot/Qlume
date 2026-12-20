@@ -1,7 +1,8 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -10,10 +11,12 @@
 
 #include "qlume/config.hpp"
 #include "qlume/core/agent.hpp"
+#include "qlume/core/backfill.hpp"
 #include "qlume/core/bot.hpp"
 #include "qlume/core/group_store.hpp"
 #include "qlume/core/memory.hpp"
 #include "qlume/core/onebot.hpp"
+#include "qlume/core/policy.hpp"
 #include "qlume/net/ai.hpp"
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/persona.hpp"
@@ -137,11 +140,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model);
+    qlume::AiClient ai(cfg->ai.api_base, key_env, cfg->ai.model, cfg->ai.timeout_ms,
+                       cfg->ai.max_retries);
     qlume::OnebotClient client(cfg->onebot.ws_url, cfg->onebot.access_token,
                                cfg->heartbeat_timeout_ms,
                                cfg->onebot.http_url, cfg->onebot.http_access_token);
-    qlume::MemoryManager memory(cfg->data_dir, cfg->max_history);
+    qlume::MemoryManager memory(cfg->data_dir, cfg->max_history, resolve_db_path(*cfg));
     qlume::GroupStore store(resolve_db_path(*cfg));
     if (!store.ok()) {
         std::cerr << "无法打开群消息数据库 " << resolve_db_path(*cfg) << ": "
@@ -156,15 +160,13 @@ int main(int argc, char* argv[]) {
                          cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms);
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
 
-    // 每个群首次触发时回填一次历史消息（带锁去重，网络调用只在 Worker 线程发生）
-    std::mutex backfill_mutex;
-    std::unordered_set<std::int64_t> backfill_done;
+    // 每个群首次触发时回填一次历史消息；失败后可重试，成功后才永久标记完成
+    qlume::GroupBackfillTracker backfill_tracker;
     auto ensure_group_backfilled = [&](std::int64_t group_id) {
         if (cfg->group_history_backfill_count <= 0) return;
-        {
-            std::lock_guard<std::mutex> lock(backfill_mutex);
-            if (!backfill_done.insert(group_id).second) return;
-        }
+        if (!backfill_tracker.try_begin(group_id)) return;
+
+        bool any_request_ok = false;
         int fetched = 0;
         std::int64_t anchor = 0;
         while (fetched < cfg->group_history_backfill_count) {
@@ -172,7 +174,11 @@ int main(int argc, char* argv[]) {
             const int page = remain > 50 ? 50 : remain;
             // 带锚点翻页时响应包含锚点本身，因此多请求 1 条来换取 page 条更旧消息
             const int request_count = (anchor == 0) ? page : (page + 1);
-            const auto batch = client.fetch_group_messages(group_id, request_count, anchor, true);
+            bool request_ok = false;
+            const auto batch =
+                client.fetch_group_messages(group_id, request_count, anchor, true, &request_ok);
+            if (!request_ok) break;   // 网络/接口失败：不标记完成，下次触发重试
+            any_request_ok = true;
             if (batch.empty()) break;
 
             int inserted = 0;
@@ -193,11 +199,15 @@ int main(int argc, char* argv[]) {
             if (oldest->message_id == anchor) break;
             anchor = oldest->message_id;
         }
+        backfill_tracker.finish(group_id, any_request_ok);
     };
 
     bot.set_merge_callback([&](const qlume::MergedMessage& msg) {
         const bool is_group = (msg.key.type == qlume::MessageType::kGroup);
         const std::int64_t user_id = is_group ? msg.sender_id : msg.key.peer_id;
+        const qlume::SenderRole role =
+            qlume::resolve_sender_role(*cfg, msg.key.type, msg.key.peer_id, user_id);
+        if (role == qlume::SenderRole::kBlocked) return;
 
         // 纯空触发（例如只 @ 没内容且等待超时）不调用 AI
         if (msg.text.empty() && msg.image_urls.empty() && msg.quoted_message_id == 0) return;
@@ -231,70 +241,105 @@ int main(int argc, char* argv[]) {
                                                   msg.text, data_urls, gctx);
         // 有工具时走通用 Agent 工具调用循环；失败则回退普通流式对话
         std::optional<std::string> reply;
+        std::string ai_error;
         if (!tools.empty()) {
             const qlume::CompletionFn complete =
-                [&ai](const std::vector<qlume::ChatMessage>& msgs,
-                      const std::vector<qlume::ToolSpec>& specs) {
-                    return ai.chat_with_tools(msgs, specs);
+                [&ai, &ai_error](const std::vector<qlume::ChatMessage>& msgs,
+                                 const std::vector<qlume::ToolSpec>& specs) {
+                    std::string err;
+                    auto result = ai.chat_with_tools(msgs, specs, &err);
+                    if (!result) ai_error = err;
+                    return result;
                 };
-            const qlume::ToolContext tool_ctx{is_group ? msg.key.peer_id : 0, user_id};
+            const qlume::ToolContext tool_ctx{is_group ? msg.key.peer_id : 0, user_id, role};
             reply = qlume::run_agent_loop(tools, messages, complete,
                                           cfg->agent_max_tool_rounds, tool_ctx);
             if (!reply) {
-                std::cerr << "[agent] 工具调用失败或超过最大轮数，回退普通对话\n";
-                reply = ai.chat_stream(messages);
+                std::cerr << "[agent] 工具调用失败或超过最大轮数"
+                          << (ai_error.empty() ? "" : "（" + ai_error + "）")
+                          << "，回退普通对话\n";
+                if (!ai.cancelled()) {
+                    ai_error.clear();
+                    reply = ai.chat_stream(messages, {}, &ai_error);
+                }
             }
         } else {
             // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
-            reply = ai.chat_stream(messages);
+            reply = ai.chat_stream(messages, {}, &ai_error);
         }
-        if (!reply || reply->empty()) return;
 
-        // 静默：AI 明确请求不回（[[noreply]]）
-        if (qlume::is_noreply(*reply)) return;
-
-        const std::string mem_text = msg.text.empty() ? "[图片]" : msg.text;
-        memory.record_and_consolidate(ai, msg.key, user_id, mem_text, *reply);
-        memory.save();
-
-        // 多气泡 [[split]] + 表情/分片 + 群聊引用回复；
+        // 发送回复：多气泡 [[split]] + 表情/分片 + 群聊引用回复 + 气泡间隔；
         // 每片等待 SnowLuma echo 回执后再发下一片，保证顺序；失败重试一次后中止后续分片
-        bool first_msg = true;
-        bool send_aborted = false;
-        for (const auto& bubble : qlume::split_bubbles(*reply, 6)) {
-            const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
-            for (const auto& segs : reply_msgs) {
-                auto parts = segs;
-                if (is_group && first_msg && msg.message_id != 0) {
-                    parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
-                                                 std::to_string(msg.message_id)});
-                }
-                first_msg = false;
-                bool sent = false;
-                for (int attempt = 1; attempt <= 2 && !sent; ++attempt) {
-                    sent = is_group
-                               ? client.send_group_msg(msg.key.peer_id, parts,
-                                                       cfg->send_timeout_ms)
-                               : client.send_private_msg(msg.key.peer_id, parts,
-                                                         cfg->send_timeout_ms);
-                    if (!sent) {
-                        std::cerr << "[send] 分片发送失败，第 " << attempt << " 次尝试\n";
+        auto send_text = [&](const std::string& reply_text) {
+            bool first_msg = true;
+            bool send_aborted = false;
+            bool sent_any = false;
+            for (const auto& bubble : qlume::split_bubbles(reply_text, 6)) {
+                const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
+                for (const auto& segs : reply_msgs) {
+                    if (sent_any && cfg->bubble_interval_ms > 0) {
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(cfg->bubble_interval_ms));
                     }
+                    auto parts = segs;
+                    if (is_group && first_msg && msg.message_id != 0) {
+                        parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
+                                                     std::to_string(msg.message_id)});
+                    }
+                    first_msg = false;
+                    bool sent = false;
+                    for (int attempt = 1; attempt <= 2 && !sent; ++attempt) {
+                        sent = is_group
+                                   ? client.send_group_msg(msg.key.peer_id, parts,
+                                                           cfg->send_timeout_ms)
+                                   : client.send_private_msg(msg.key.peer_id, parts,
+                                                             cfg->send_timeout_ms);
+                        if (!sent) {
+                            std::cerr << "[send] 分片发送失败，第 " << attempt << " 次尝试\n";
+                        }
+                    }
+                    if (!sent) {
+                        std::cerr << "[send] 分片发送失败，停止后续分片以避免乱序\n";
+                        send_aborted = true;
+                        break;
+                    }
+                    sent_any = true;
                 }
-                if (!sent) {
-                    std::cerr << "[send] 分片发送失败，停止后续分片以避免乱序\n";
-                    send_aborted = true;
-                    break;
+                if (send_aborted) break;
+            }
+        };
+
+        if (!reply || reply->empty()) {
+            if (!ai_error.empty()) {
+                std::cerr << "[ai] 请求失败（" << qlume::format_local_time(
+                                 qlume::now_epoch_seconds()) << "）：" << ai_error << "\n";
+                if (!ai.cancelled()) {
+                    send_text("我这边暂时没连上，稍等一下再问。");
                 }
             }
-            if (send_aborted) break;
+            return;
         }
+
+        // 静默：AI 请求不回（包含 [[noreply]] 即静默，并剥掉正文中的残留标记）
+        if (qlume::is_noreply(*reply)) return;
+        const std::string reply_text = qlume::strip_noreply_markers(*reply);
+        if (reply_text.empty()) return;
+
+        const std::string mem_text = msg.text.empty() ? "[图片]" : msg.text;
+        memory.record_and_consolidate(ai, msg.key, user_id, mem_text, reply_text);
+        memory.save();
+
+        send_text(reply_text);
     });
 
     client.set_message_callback([&](const std::string& json_text) {
         auto msg = qlume::parse_message_event(json_text);
         if (!msg) return;
         self_id = msg->self_id;
+        // 权限判定：被忽略/未授权群或个人直接丢弃，不做入库与回复
+        const qlume::SenderRole role = qlume::resolve_sender_role(
+            *cfg, msg->type, msg->peer_id, msg->sender_id);
+        if (role == qlume::SenderRole::kBlocked) return;
         // 所有群消息先入库（含未 @ 机器人的消息），供上下文与前后发言查询
         if (msg->type == qlume::MessageType::kGroup) {
             const auto record = qlume::to_group_message(*msg);
@@ -313,10 +358,21 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
+    // 先停止接收新消息并等待在途任务；给 AI 请求留出自然结束的宽限期，超时后取消
+    const int shutdown_wait = (std::max)(1000, cfg->shutdown_wait_ms);
+    const int grace_ms = (std::min)(5000, shutdown_wait);
+    if (!bot.stop(grace_ms)) {
+        std::cout << "等待在途任务超时，取消 AI 请求并继续退出...\n";
+        ai.cancel();
+        if (!bot.stop(shutdown_wait - grace_ms)) {
+            std::cerr << "在途任务仍未结束，强制退出\n";
+            memory.save();
+            std::_Exit(1);
+        }
+    }
     client.stop();      // 触发 run() 返回（含自动重连循环退出）
     run_thread.join();
-    bot.stop();         // 等待在途 AI 调用完成
-    memory.save();      // 落盘会话历史与长期记忆
+    memory.save();      // 落盘（SQLite 已增量写入，此处兼容收尾）
     std::cout << "Qlume 已退出\n";
     return 0;
 }
