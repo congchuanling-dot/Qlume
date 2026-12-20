@@ -1122,6 +1122,10 @@ private:
 | SQLite 记忆 | 换掉 JSON 文件 | SQL、连接池、迁移 |
 | RAG | 长期知识库 | 向量检索、嵌入 |
 
+> 已完成：表情包（`build_reply` 解析 `[face:id]` + 段数组发送）、图片多模态（`fetch_image_data_url`
+> 下载转 base64 + `ChatMessage.image_urls`）、流式输出（`AiClient::chat_stream` SSE 接收）。
+> 剩余：Function Calling、敏感词、SQLite、RAG、语音。
+
 ---
 
 ## 6. C++ 编码规范（本项目强制）
@@ -1255,7 +1259,7 @@ DeepSeek 出错时也返回 HTTP 200 + 错误 JSON 体，先打印完整响应�
 
 ## 11. 当前状态
 
-阶段 0~7 已完成并可用，阶段 8（进阶）仍为可选、未实现。
+阶段 0~7 已完成并可用；阶段 8（进阶）部分完成，剩余为可选项。
 
 | 阶段 | 状态 |
 |---|---|
@@ -1264,7 +1268,7 @@ DeepSeek 出错时也返回 HTTP 200 + 错误 JSON 体，先打印完整响应�
 | 5 触发 / 防抖 / Worker 池 / 分片 | 完成（含标点优先分片、每会话串行） |
 | 6 会话历史持久化 | 完成（短期滑窗 + LLM 滚动总结；长期结构化记忆 + LLM 巩固 + 检索） |
 | 7 稳定性 | 完成（自动重连、心跳看门狗、Ctrl+C 优雅退出） |
-| 8 进阶 | 未做（流式、多模态、敏感词、表情包、语音、SQLite） |
+| 8 进阶 | 部分完成：表情包、图片多模态、流式输出已落地；敏感词、Function Calling、SQLite、RAG、语音仍未做 |
 
-原 `main.cpp` 的 TODO 已落地：role 枚举、persona 人格、上下文记忆、分片改进；消息段结构已扩展，
-为后续多模态 / 表情包 / 敏感词预留了基础。敏感词、表情包、语音等仍属阶段 8 可选项。
+原 `main.cpp` 的 TODO 已落地：role 枚举、persona 人格、上下文记忆、分片改进、表情包、多模态、流式。
+阶段 8 剩余（敏感词、Function Calling、SQLite、RAG、语音）为可选项，按需推进。

@@ -8,7 +8,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "qlume/core/onebot.hpp"
 #include "qlume/net/winhttp_util.hpp"
 
 namespace qlume {
@@ -33,6 +35,9 @@ public:
 
     void send_private_msg(std::int64_t user_id, const std::string& text);
     void send_group_msg(std::int64_t group_id, const std::string& text);
+    // 发送消息段数组（支持 text / face 等），message 用 OneBot 段数组形式
+    void send_private_msg(std::int64_t user_id, const std::vector<ReplySegment>& segments);
+    void send_group_msg(std::int64_t group_id, const std::vector<ReplySegment>& segments);
     void send_raw(const std::string& text);
 
 private:

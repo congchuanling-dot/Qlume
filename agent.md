@@ -1,0 +1,207 @@
+# Qlume · AI Agent 开发规范
+
+> 本文档是 AI Agent 在本仓库进行代码生成、修改与维护时的唯一权威参考。
+> 任何与本文档冲突的临时判断，以本文档为准；确需偏离时，先与用户确认并更新本文档。
+
+---
+
+## 0. 文档用途
+
+- 统一后续所有改动（新功能、重构、修 bug、写测试）的行为边界。
+- 确保 Agent 产出与项目既有结构、技术选型、编码风格一致。
+- 让 Agent 无需重读全部源码即可安全、可验证地工作。
+
+---
+
+## 1. 项目技术架构
+
+### 1.1 项目定位与数据流
+
+Qlume 是一个 QQ + 大模型的聊天机器人：接入 SnowLuma（QQ 的 OneBot v11 网关），
+调 OpenAI 兼容接口（DeepSeek 等）生成回复。
+
+数据流（单向理解即可，勿改协议边界）：
+
+```text
+QQ 客户端
+   │ Hook
+   ▼
+SnowLuma（OneBot v11 WS 服务端，ws://127.0.0.1:3001/，role=Universal）
+   │ 事件 JSON（post_type=message / meta_event 等）
+   ▼
+OnebotClient（WS 收事件，WinHTTP）
+   │ 回调原始 JSON 字符串
+   ▼
+parse_message_event → IncomingMessage（含消息段）
+   ▼
+BotEngine（触发判定 → 防抖合并 → 投递 Worker 池）
+   ▼
+Worker 线程：MemoryManager.build_prompt + AiClient.chat
+   ▼
+BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
+```
+
+### 1.2 模块划分与依赖
+
+| 模块 | 路径 | 职责 | 依赖 |
+|---|---|---|---|
+| config | `config.hpp/.cpp` | JSON 配置加载 + 校验 | nlohmann/json |
+| persona | `persona.hpp/.cpp` | 人格 system prompt 热加载 | 无 |
+| onebot | `core/onebot.hpp/.cpp` | 消息模型 + 事件解析（纯函数） | nlohmann/json |
+| bot | `core/bot.hpp/.cpp` | 触发/防抖/Worker 池/分片 | onebot |
+| memory | `core/memory.hpp/.cpp` | 短期滑窗 + 长期记忆 + LLM 编排 | bot, ai |
+| ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS） | winhttp_util |
+| onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳） | winhttp_util |
+| winhttp_util | `net/winhttp_util.hpp` | WinHTTP RAII 句柄 + UTF-8 转换 | 无 |
+
+依赖规则：**core 不依赖 net 的具体实现细节**；`memory` 通过 `AiClient` 声明使用网络，
+网络实现集中在 `net/`。新增模块必须明确其所属层（core / net / 顶层）并在此登记。
+
+### 1.3 线程模型（不可破坏）
+
+| 线程 | 职责 | 硬性约束 |
+|---|---|---|
+| WS 接收线程 | 收事件 → 解析 → `bot.on_message` | **禁止做网络调用**，只写防抖缓冲 |
+| 调度线程 | 用到期时间判断防抖会话，投递 Worker | 持锁时**禁止调用外部代码** |
+| Worker 池（默认 2 线程） | 执行阻塞的 `ai.chat` + 记忆处理 | 同一会话串行（`busy_` 集合保证） |
+| 发送 | 任意线程调 `send_*_msg` | `send_raw` 内部已加锁 |
+
+---
+
+## 2. 代码开发规范与约束
+
+### 2.1 编码风格（强制，摘自 README 第 6 节）
+
+| 对象 | 风格 | 示例 |
+|---|---|---|
+| 类 / 结构体 / 枚举 | `PascalCase` | `BotEngine`、`MessageType` |
+| 函数 / 变量 / 命名空间 | `snake_case` | `load_config`、`max_history` |
+| 编译期常量 | `kPascalCase` | `kMaxRetries` |
+| 成员变量 | 尾下划线 | `data_`、`mutex_` |
+| 文件名 | 小写 + 下划线 | `onebot_client.cpp` |
+
+- 缩进 4 空格，行宽 ≤ 100，左花括号不换行。
+- 用 `nullptr`、`enum class`、`constexpr`、`using`；**不用** `NULL`、裸 `enum`、`#define` 常量、`typedef`。
+- 头文件统一 `#pragma once`；普通函数定义放 `.cpp`，头文件只放声明/模板/inline。
+- 代码与注释统一中文（用户要求），源码 UTF-8 无 BOM。
+
+核心规则：**RAII**（不手写 `new`/`delete`）、**const 正确性**（不修改的成员函数加 `const`，
+大对象传 `const&`，只读字符串用 `string_view`）、**失败用 `std::optional`**（不用异常做控制流）。
+
+### 2.2 目录结构要求
+
+```text
+Qlume/
+├─ CMakeLists.txt            # 构建定义（新源文件必须在此登记）
+├─ CMakePresets.json         # win64 预设（勿改，除非换工具链）
+├─ agent.md                  # 本文档
+├─ config/
+│  ├─ config.example.json    # 配置模板（新增配置项必须同步这里）
+│  ├─ persona.md             # 人格提示词（可热加载）
+│  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
+├─ include/qlume/            # 头文件，按 core / net / 顶层分层
+├─ src/                      # 实现，与头文件一一对应
+├─ tests/                    # test_*.cpp，一个模块一个
+├─ third_party/              # nlohmann/json.hpp（勿改动）
+└─ build/ data/              # 构建产物 / 运行时数据（勿提交）
+```
+
+- **一个头文件配一个实现文件，文件名一致**；禁止零散小文件，同类功能合并到同一文件。
+- 新增 `.cpp` 必须同时：① 加入 `CMakeLists.txt` 对应 target；② 若被测试模块间接依赖，补链接关系。
+- `data/`、`config/config.json`、`*.exe/obj/pdb/ilk`、`build/` 已在 `.gitignore`，不得解除。
+
+### 2.3 构建与测试（唯一可执行方式）
+
+MSVC 必须经 VS 开发环境加载标准库头文件，**不能**直接裸 `cl`（会报 `cstdint` 找不到）：
+
+```powershell
+cd g:\beliveOnly\qqBot\Qlume
+Import-Module "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\Community" -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+
+cmake --preset win64
+cmake --build --preset win64
+
+# 三个测试，全部 exit 0 才算通过
+.\build\test_onebot.exe
+.\build\test_bot.exe
+.\build\test_memory.exe
+```
+
+- **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。
+- 每次新增可测的纯逻辑，必须在 `tests/` 补对应 `assert` 用例（覆盖正常/边界/错误输入）。
+- 编译警告（`/W4` 或 `-Wall -Wextra -Wpedantic`）**必须清零**，禁止用选项压警告。
+
+### 2.4 提交规范
+
+- 提交信息用中文，格式：`<类型>: <简述>`，类型取 `feat / fix / refactor / test / docs / chore`。
+- 一次提交只做一件事；不混入无关改动。
+- 禁止提交：`config/config.json`、`data/`、任何构建产物、密钥。
+
+---
+
+## 3. 开发流程与协作约定
+
+### 3.1 分支管理
+
+- 单人学习项目，默认直接在 `master` 上提交小步改动。
+- 较大特性（如阶段 8 的流式、多模态）先开 `feature/xxx` 分支，完成并验证后合并。
+- 不 force-push，不 rebase 已推送分支，不越过 git hooks。
+
+### 3.2 测试要求
+
+- 轻量测试用 `assert`，不引入 GoogleTest 等框架（技术选型已定）。
+- 纯逻辑（解析、分片、触发判定、记忆检索）必须可脱离网络单测。
+- 涉及网络的代码（ai / onebot_client）不做单测，靠运行验证。
+
+### 3.3 部署与运行流程
+
+前置条件（缺一不可）：
+1. 环境变量 `DEEPSEEK_API_KEY` 已设置（或 `config.json` 里 `ai.api_key_env` 指向的那个变量）。
+2. `config/config.json` 存在且 `onebot.access_token` 与 SnowLuma 当前登录号的 token 一致。
+3. SnowLuma 已在 `127.0.0.1:3001` 监听，且无其它程序（如 madoka）抢占 3001。
+
+```powershell
+# 校验配置
+.\build\qlume.exe --check     # 应输出 config check OK
+# 启动（Ctrl+C 优雅退出）
+.\build\qlume.exe
+```
+
+---
+
+## 4. 核心设计原则与技术选型
+
+| 项 | 选型 | 原因（不得擅自更换） |
+|---|---|---|
+| 语言 | C++17 | MSVC/MinGW 都稳定，够用不追新 |
+| 构建 | CMake + Ninja | target 化，preset 固定 |
+| 网络 | **Windows 原生 WinHTTP** | 免 vcpkg、免第三方网络库，内置 WS+HTTPS、重连/心跳 |
+| JSON | nlohmann/json（单头） | 已在 `third_party/` |
+| 测试 | `assert` | 学习项目轻量优先 |
+
+设计原则（新代码必须遵守）：
+1. **RAII**：资源生命周期绑定对象（`WinHandle` 即范例），业务代码零 `new`/`delete`。
+2. **职责单一但不过度拆分**：一个类一个清晰职责；避免为了"看起来高级"上模板元编程或引入设计模式。
+3. **逻辑与 IO 分离**：解析/判定/分片写成纯函数（`static`，无全局状态），便于测试。
+4. **边界校验只在系统边界做**：用户输入、外部 API、文件 IO 处兜底；内部代码信任框架保证。
+5. **线程安全显式化**：共享状态一律用 `std::mutex` / `std::atomic`，禁止 `volatile` 做同步。
+
+---
+
+## 5. 必须严格遵守的规则与注意事项
+
+1. **不要引入 vcpkg / IXWebSocket / libcurl**。项目已用 WinHTTP 替代，README 早期阶段描述过这三者但属历史内容；新代码不得把它们加回来。
+2. **保留 `/utf-8` 编译选项**（MSVC 下）：源码含中文注释，缺了会触发 `C4819` 并吞掉后续代码。
+3. **头文件不 `using namespace std`**，实现文件也尽量用 `std::` 前缀。
+4. **分片必须沿 UTF-8 码点/标点边界**，禁止按 `char` 硬切中文（中文 3 字节）。
+5. **回调/调度线程不得做阻塞网络调用**，否则单会话卡住全站（历史 bug 教训）。
+6. **长文/记忆历史数据**写入 `data/`，加锁 + 原子写（临时文件 + `rename`），禁止直接覆盖写。
+7. **阶段 8 剩余项**：敏感词校验、Function Calling、SQLite、RAG、语音——做之前先与用户确认优先级，不要擅自开工。（已实现：表情包、图片多模态、流式输出）
+8. **改 `CMakeLists.txt` 后必须重新 `cmake --preset win64`** 再构建，直接 `--build` 可能沿用旧生成文件。
+9. **不写死密钥**：API key 一律走环境变量；新增任何密钥类配置只能进 `config.example.json` 占位，不写真实值。
+10. **测试可重复**：测试若产生临时文件（如 `test_memory` 的 `data/`），必须在用例开头清理、结尾移除，避免二次运行失败。
+
+---
+
+*本文档随项目演进持续更新；发现描述与代码不一致时，以代码为准并回写本文档。*

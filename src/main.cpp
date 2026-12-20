@@ -54,21 +54,30 @@ int main(int argc, char* argv[]) {
     qlume::Persona persona;
 
     bot.set_merge_callback([&](const qlume::SessionKey& key, std::int64_t sender_id,
-                               const std::string& text) {
+                               const std::string& text,
+                               const std::vector<std::string>& image_urls) {
         const bool is_group = (key.type == qlume::MessageType::kGroup);
         const std::int64_t user_id = is_group ? sender_id : key.peer_id;
 
+        // 下载图片并转 base64 data URL（多模态输入）
+        std::vector<std::string> data_urls;
+        for (const auto& u : image_urls) {
+            if (auto d = ai.fetch_image_data_url(u)) data_urls.push_back(*d);
+        }
+
         const auto messages =
-            memory.build_prompt(user_id, key, persona.get(cfg->persona_path), text);
-        const auto reply = ai.chat(messages);
+            memory.build_prompt(user_id, key, persona.get(cfg->persona_path), text, data_urls);
+        // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
+        const auto reply = ai.chat_stream(messages);
         if (!reply || reply->empty()) return;
 
-        memory.record_and_consolidate(ai, key, user_id, text, *reply);
+        const std::string mem_text = text.empty() ? "[图片]" : text;
+        memory.record_and_consolidate(ai, key, user_id, mem_text, *reply);
         memory.save();
 
-        for (const auto& part : qlume::BotEngine::split_reply(*reply, cfg->split_chars)) {
-            if (is_group) client.send_group_msg(key.peer_id, part);
-            else client.send_private_msg(key.peer_id, part);
+        for (const auto& segs : qlume::build_reply(*reply, cfg->split_chars)) {
+            if (is_group) client.send_group_msg(key.peer_id, segs);
+            else client.send_private_msg(key.peer_id, segs);
         }
     });
 

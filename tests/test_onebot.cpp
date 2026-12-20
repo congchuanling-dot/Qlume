@@ -50,5 +50,46 @@ int main() {
         assert(!qlume::parse_message_event(json).has_value());
     }
 
+    // ---- image 段解析 + image_urls_of ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"user_id":987654,"self_id":3414206421,
+            "message":[
+                {"type":"image","data":{"url":"http://127.0.0.1:3000/a.png","file":""}},
+                {"type":"text","data":{"text":"看这个"}}
+            ]
+        })";
+        const auto m = qlume::parse_message_event(json);
+        assert(m.has_value());
+        const auto urls = qlume::image_urls_of(*m);
+        assert(urls.size() == 1 && urls[0] == "http://127.0.0.1:3000/a.png");
+        assert(m->text == "看这个");
+    }
+
+    // ---- build_reply：回复文本 → 段数组 + 分片 ----
+    {
+        // 纯文本短回复：单条单 text 段
+        const auto msgs = qlume::build_reply("短文本", 100);
+        assert(msgs.size() == 1 && msgs[0].size() == 1);
+        assert(msgs[0][0].kind == qlume::ReplySegment::Kind::kText);
+        assert(msgs[0][0].data == "短文本");
+    }
+    {
+        // 表情标记解析成 face 段
+        const auto msgs = qlume::build_reply("你好[face:178]", 100);
+        assert(msgs.size() == 1 && msgs[0].size() == 2);
+        assert(msgs[0][0].kind == qlume::ReplySegment::Kind::kText && msgs[0][0].data == "你好");
+        assert(msgs[0][1].kind == qlume::ReplySegment::Kind::kFace && msgs[0][1].data == "178");
+    }
+    {
+        // 长文本分片，不切断中文（复用 UTF-8 边界逻辑）
+        std::string long_text;
+        for (int i = 0; i < 50; ++i) long_text += "你好";
+        const auto msgs = qlume::build_reply(long_text, 30);
+        assert(msgs.size() > 1);
+        for (const auto& m : msgs) assert(!m.empty());
+    }
+
     return 0;
 }

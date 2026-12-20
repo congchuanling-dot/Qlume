@@ -27,6 +27,7 @@ add_executable(test_onebot
 add_executable(test_bot
     tests/test_bot.cpp
     src/core/bot.cpp
+    src/core/onebot.cpp
 )
 
 add_executable(test_memory

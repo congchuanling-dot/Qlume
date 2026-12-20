@@ -52,8 +52,10 @@ public:
 
     // ---- 对话编排（LLM 记忆处理的内聚入口） ----
     // 组装一次完整请求：persona + 长期记忆 + 滚动摘要 + 近期历史 + 当前消息
+    // image_urls 为当前消息附带的多模态图片（base64 data URL），空则纯文本
     std::vector<ChatMessage> build_prompt(std::int64_t user_id, const SessionKey& key,
-                                          const std::string& persona, const std::string& text);
+                                          const std::string& persona, const std::string& text,
+                                          const std::vector<std::string>& image_urls);
     // 记录本轮对话，并在滑窗溢出时用 LLM 做滚动总结 + 长期记忆巩固
     void record_and_consolidate(AiClient& ai, const SessionKey& key, std::int64_t user_id,
                                 const std::string& user_text, const std::string& reply);

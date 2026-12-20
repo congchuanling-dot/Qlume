@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,7 +27,8 @@ inline Role role_from_string(const std::string& s) {
 
 struct ChatMessage {
     Role role = Role::kUser;
-    std::string content;
+    std::string content;                    // 纯文本
+    std::vector<std::string> image_urls;    // 图片（base64 data URL 或 http url，多模态）
 };
 
 // 调用 OpenAI 兼容 Chat Completions 接口的客户端
@@ -36,6 +38,15 @@ public:
 
     // 发送多轮对话，返回助手回复文本；失败返回 nullopt
     std::optional<std::string> chat(const std::vector<ChatMessage>& messages) const;
+
+    // 流式请求（SSE），返回完整回复；on_delta 每收到一段增量文本时回调（可空）。
+    // 用于长回复：边生成边接收，避免非流式整体等待导致超时。
+    std::optional<std::string> chat_stream(
+        const std::vector<ChatMessage>& messages,
+        const std::function<void(const std::string&)>& on_delta = {}) const;
+
+    // 下载图片（http/https url 或本地文件路径）并转成 base64 data URL；失败返回 nullopt
+    std::optional<std::string> fetch_image_data_url(const std::string& url) const;
 
 private:
     std::string api_base_;

@@ -195,6 +195,23 @@ void OnebotClient::watchdog_loop() {
     }
 }
 
+namespace {
+
+// 把回复段数组序列化成 OneBot v11 的 message 段数组
+nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& s : segments) {
+        if (s.kind == ReplySegment::Kind::kText) {
+            arr.push_back({{"type", "text"}, {"data", {{"text", s.data}}}});
+        } else {
+            arr.push_back({{"type", "face"}, {"data", {{"id", s.data}}}});
+        }
+    }
+    return arr;
+}
+
+}  // namespace
+
 void OnebotClient::send_private_msg(std::int64_t user_id, const std::string& text) {
     nlohmann::json j;
     j["action"] = "send_private_msg";
@@ -208,6 +225,24 @@ void OnebotClient::send_group_msg(std::int64_t group_id, const std::string& text
     j["action"] = "send_group_msg";
     j["params"]["group_id"] = group_id;
     j["params"]["message"] = text;
+    send_raw(j.dump());
+}
+
+void OnebotClient::send_private_msg(std::int64_t user_id,
+                                    const std::vector<ReplySegment>& segments) {
+    nlohmann::json j;
+    j["action"] = "send_private_msg";
+    j["params"]["user_id"] = user_id;
+    j["params"]["message"] = segments_to_json(segments);
+    send_raw(j.dump());
+}
+
+void OnebotClient::send_group_msg(std::int64_t group_id,
+                                  const std::vector<ReplySegment>& segments) {
+    nlohmann::json j;
+    j["action"] = "send_group_msg";
+    j["params"]["group_id"] = group_id;
+    j["params"]["message"] = segments_to_json(segments);
     send_raw(j.dump());
 }
 

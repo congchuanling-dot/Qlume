@@ -2,40 +2,6 @@
 
 namespace qlume {
 
-namespace {
-
-// 返回一个 UTF-8 字符占用的字节数（1~4），用于避免从多字节字符中间切断
-int utf8_char_len(unsigned char c) {
-    if ((c & 0x80u) == 0) return 1;
-    if ((c & 0xE0u) == 0xC0u) return 2;
-    if ((c & 0xF0u) == 0xE0u) return 3;
-    if ((c & 0xF8u) == 0xF0u) return 4;
-    return 1;  // 非法序列按单字节兜底
-}
-
-// 判断 text[pos] 是否是一个可断句标点的起点，返回其占用字节数（0 表示不是）
-std::size_t punct_len(const std::string& text, std::size_t pos) {
-    const unsigned char c = static_cast<unsigned char>(text[pos]);
-    // 单字节标点/空白
-    if (c == '\n' || c == ' ' || c == '!' || c == '?' || c == ';' ||
-        c == ':' || c == ',' || c == '.') {
-        return 1;
-    }
-    // 中文标点（UTF-8 三字节）：。！？；，、
-    static const char* kZh[] = {
-        "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F",
-        "\xEF\xBC\x9B", "\xEF\xBC\x8C", "\xE3\x80\x81",
-    };
-    if (pos + 3 <= text.size()) {
-        for (const char* p : kZh) {
-            if (text.compare(pos, 3, p, 3) == 0) return 3;
-        }
-    }
-    return 0;
-}
-
-}  // namespace
-
 bool BotEngine::should_reply(const IncomingMessage& msg) {
     if (msg.sender_id == msg.self_id) return false;   // 忽略自己发的，防死循环
     if (msg.type == MessageType::kPrivate) return true;
@@ -45,49 +11,6 @@ bool BotEngine::should_reply(const IncomingMessage& msg) {
 
 SessionKey BotEngine::session_key(const IncomingMessage& msg) {
     return {msg.type, msg.peer_id};
-}
-
-std::vector<std::string> BotEngine::split_reply(const std::string& text, int limit) {
-    std::vector<std::string> parts;
-    if (text.empty()) return parts;
-    if (limit <= 0) {
-        parts.push_back(text);
-        return parts;
-    }
-
-    std::size_t start = 0;
-    while (start < text.size()) {
-        const std::size_t remaining = text.size() - start;
-        if (remaining <= static_cast<std::size_t>(limit)) {
-            parts.push_back(text.substr(start));
-            break;
-        }
-
-        const std::size_t max_cut = start + static_cast<std::size_t>(limit);
-        // 优先在窗口内找一个标点作为切点
-        std::size_t cut = std::string::npos;
-        std::size_t plen = 0;
-        for (std::size_t pos = max_cut; pos > start; --pos) {
-            plen = punct_len(text, pos);
-            if (plen > 0) {
-                cut = pos;
-                break;
-            }
-        }
-
-        if (cut == std::string::npos) {
-            // 无标点：回退到 UTF-8 边界硬切
-            cut = max_cut;
-            while (cut > start && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
-                --cut;
-            }
-            plen = 0;
-        }
-
-        parts.push_back(text.substr(start, cut - start + plen));
-        start = cut + plen;
-    }
-    return parts;
 }
 
 BotEngine::BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads)
@@ -111,16 +34,19 @@ void BotEngine::set_merge_callback(MergeCallback cb) {
 
 void BotEngine::on_message(const IncomingMessage& msg) {
     if (!should_reply(msg)) return;
-    if (msg.text.empty()) return;   // 无文本（如纯图片）暂不触发
+
+    const auto urls = image_urls_of(msg);
+    if (msg.text.empty() && urls.empty()) return;   // 无文本且无图片，不触发
 
     const auto now = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto& p = pending_[session_key(msg)];
-    if (p.text.empty()) {
+    if (p.text.empty() && p.image_urls.empty()) {
         p.first_at = now;
     }
     p.text += msg.text;
+    p.image_urls.insert(p.image_urls.end(), urls.begin(), urls.end());
     p.sender_id = msg.sender_id;   // 记录最后一次触发者，供上层按"人"维护记忆
     p.last_at = now;
     cv_.notify_one();
@@ -151,7 +77,8 @@ void BotEngine::scheduler_loop() {
         const auto now = std::chrono::steady_clock::now();
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (busy_.count(it->first) == 0 && deadline_of(it->second) <= now) {
-                due.push_back({it->first, it->second.sender_id, it->second.text});
+                due.push_back({it->first, it->second.sender_id, it->second.text,
+                               it->second.image_urls});
                 busy_.insert(it->first);
                 it = pending_.erase(it);
             } else {
@@ -193,7 +120,7 @@ void BotEngine::worker_loop() {
 
         lock.unlock();
         try {
-            if (on_merge_) on_merge_(task.key, task.sender_id, task.text);
+            if (on_merge_) on_merge_(task.key, task.sender_id, task.text, task.image_urls);
         } catch (...) {
             // 保持 Worker 存活，避免一条异常消息拖垮整个池
         }

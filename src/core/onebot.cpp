@@ -16,6 +16,93 @@ std::int64_t parse_i64(const std::string& s) {
     }
 }
 
+// 返回一个 UTF-8 字符占用的字节数（1~4），避免从多字节字符中间切断
+int utf8_char_len(unsigned char c) {
+    if ((c & 0x80u) == 0) return 1;
+    if ((c & 0xE0u) == 0xC0u) return 2;
+    if ((c & 0xF0u) == 0xE0u) return 3;
+    if ((c & 0xF8u) == 0xF0u) return 4;
+    return 1;  // 非法序列按单字节兜底
+}
+
+// 判断 text[pos] 是否是可断句标点的起点，返回其占用字节数（0 表示不是）
+std::size_t punct_len(const std::string& text, std::size_t pos) {
+    const unsigned char c = static_cast<unsigned char>(text[pos]);
+    if (c == '\n' || c == ' ' || c == '!' || c == '?' || c == ';' ||
+        c == ':' || c == ',' || c == '.') {
+        return 1;
+    }
+    // 中文标点（UTF-8 三字节）：。！？；，、
+    static const char* kZh[] = {
+        "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F",
+        "\xEF\xBC\x9B", "\xEF\xBC\x8C", "\xE3\x80\x81",
+    };
+    if (pos + 3 <= text.size()) {
+        for (const char* p : kZh) {
+            if (text.compare(pos, 3, p, 3) == 0) return 3;
+        }
+    }
+    return 0;
+}
+
+// 把一段纯文本按 limit 切成若干子串（标点优先、UTF-8 边界兜底），每段 ≤ limit
+std::vector<std::string> split_text(const std::string& text, int limit) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t remaining = text.size() - start;
+        if (remaining <= static_cast<std::size_t>(limit)) {
+            parts.push_back(text.substr(start));
+            break;
+        }
+        const std::size_t max_cut = start + static_cast<std::size_t>(limit);
+        std::size_t cut = std::string::npos;
+        std::size_t plen = 0;
+        for (std::size_t pos = max_cut; pos > start; --pos) {
+            plen = punct_len(text, pos);
+            if (plen > 0) {
+                cut = pos;
+                break;
+            }
+        }
+        if (cut == std::string::npos) {
+            cut = max_cut;
+            while (cut > start && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            plen = 0;
+        }
+        parts.push_back(text.substr(start, cut - start + plen));
+        start = cut + plen;
+    }
+    return parts;
+}
+
+// 把含 [face:id] 标记的文本解析成段（其余为 text 段）
+std::vector<ReplySegment> parse_reply_segments(const std::string& text) {
+    std::vector<ReplySegment> out;
+    std::string cur_text;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (text.compare(i, 6, "[face:") == 0) {
+            const std::size_t end = text.find(']', i + 6);
+            if (end != std::string::npos) {
+                if (!cur_text.empty()) {
+                    out.push_back({ReplySegment::Kind::kText, std::move(cur_text)});
+                    cur_text.clear();
+                }
+                out.push_back({ReplySegment::Kind::kFace, text.substr(i + 6, end - i - 6)});
+                i = end + 1;
+                continue;
+            }
+        }
+        cur_text += text[i];
+        ++i;
+    }
+    if (!cur_text.empty()) out.push_back({ReplySegment::Kind::kText, std::move(cur_text)});
+    return out;
+}
+
 }  // namespace
 
 std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
@@ -79,6 +166,58 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
         msg.segments.push_back(std::move(s));
     }
     return msg;
+}
+
+std::vector<std::string> image_urls_of(const IncomingMessage& msg) {
+    std::vector<std::string> urls;
+    for (const auto& seg : msg.segments) {
+        if (seg.type == SegmentType::kImage && !seg.url.empty()) urls.push_back(seg.url);
+    }
+    return urls;
+}
+
+std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit) {
+    std::vector<std::vector<ReplySegment>> messages;
+    if (text.empty()) return messages;
+    if (limit <= 0) {
+        messages.push_back(parse_reply_segments(text));
+        return messages;
+    }
+
+    std::vector<ReplySegment> cur;
+    std::size_t cur_len = 0;
+
+    auto flush = [&]() {
+        if (!cur.empty()) {
+            messages.push_back(std::move(cur));
+            cur.clear();
+            cur_len = 0;
+        }
+    };
+
+    for (auto& seg : parse_reply_segments(text)) {
+        if (seg.kind == ReplySegment::Kind::kFace) {
+            const std::size_t len = seg.data.size() + 8;   // "[face:…]" 的近似长度
+            if (cur_len + len > static_cast<std::size_t>(limit) && !cur.empty()) flush();
+            cur.push_back(std::move(seg));
+            cur_len += len;
+            continue;
+        }
+        // text 段：未超限直接累积，超限内部切分
+        if (seg.data.size() <= static_cast<std::size_t>(limit)) {
+            if (cur_len + seg.data.size() > static_cast<std::size_t>(limit)) flush();
+            cur_len += seg.data.size();
+            cur.push_back(std::move(seg));
+            continue;
+        }
+        for (auto& part : split_text(seg.data, limit)) {
+            if (cur_len + part.size() > static_cast<std::size_t>(limit)) flush();
+            cur_len += part.size();
+            cur.push_back({ReplySegment::Kind::kText, std::move(part)});
+        }
+    }
+    flush();
+    return messages;
 }
 
 }  // namespace qlume

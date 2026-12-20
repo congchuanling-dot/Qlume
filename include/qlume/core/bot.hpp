@@ -39,8 +39,10 @@ class BotEngine {
 public:
     // 防抖到期后，把合并好的消息交给上层处理（在 Worker 线程中执行）
     // sender_id 为最后一次触发消息的发送者 QQ（群聊时用于按"人"维护长期记忆）
+    // image_urls 为合并期间收到的图片地址（多模态输入）
     using MergeCallback = std::function<void(const SessionKey&, std::int64_t sender_id,
-                                             const std::string&)>;
+                                             const std::string& text,
+                                             const std::vector<std::string>& image_urls)>;
 
     BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2);
     ~BotEngine();
@@ -59,12 +61,12 @@ public:
     // 纯函数，便于单元测试
     static bool should_reply(const IncomingMessage& msg);
     static SessionKey session_key(const IncomingMessage& msg);
-    static std::vector<std::string> split_reply(const std::string& text, int limit);
 
 private:
     struct Pending {
         std::string text;
         std::int64_t sender_id = 0;
+        std::vector<std::string> image_urls;
         std::chrono::steady_clock::time_point first_at;
         std::chrono::steady_clock::time_point last_at;
     };
@@ -72,6 +74,7 @@ private:
         SessionKey key;
         std::int64_t sender_id = 0;
         std::string text;
+        std::vector<std::string> image_urls;
     };
 
     void scheduler_loop();

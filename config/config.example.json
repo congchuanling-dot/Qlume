@@ -4,9 +4,9 @@
     "access_token": "请填入 SnowLuma 的 ws accessToken"
   },
   "ai": {
-    "api_base": "https://api.deepseek.com/v1",
-    "api_key_env": "DEEPSEEK_API_KEY",
-    "model": "deepseek-chat"
+    "api_base": "https://ark.cn-beijing.volces.com/api/v3",
+    "api_key_env": "ARK_API_KEY",
+    "model": "doubao-seed-2-1-lite-260915"
   },
   "debounce_ms": 2000,
   "debounce_max_ms": 7000,

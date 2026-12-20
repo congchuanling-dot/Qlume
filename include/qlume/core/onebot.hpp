@@ -38,4 +38,18 @@ struct IncomingMessage {
 // 从 OneBot v11 的 message 事件 JSON 解析；不是 message 事件返回 nullopt
 std::optional<IncomingMessage> parse_message_event(std::string_view json_text);
 
+// 从消息中提取图片 url 列表（多模态输入用）
+std::vector<std::string> image_urls_of(const IncomingMessage& msg);
+
+// 待发送的回复消息段（发送侧）：文本 / QQ 表情
+struct ReplySegment {
+    enum class Kind { kText, kFace };
+    Kind kind = Kind::kText;
+    std::string data;   // text 内容，或 face 的表情 id
+};
+
+// 把含 [face:id] 表情标记的回复文本，解析并分片成多条待发消息（每条是段数组）。
+// 表情标记作为原子单元不被切断，纯文本按 limit 沿 UTF-8/标点边界分片。
+std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit);
+
 }  // namespace qlume

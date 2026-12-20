@@ -352,7 +352,8 @@ void MemoryManager::save() const {
 
 std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const SessionKey& key,
                                                      const std::string& persona,
-                                                     const std::string& text) {
+                                                     const std::string& text,
+                                                     const std::vector<std::string>& image_urls) {
     std::vector<ChatMessage> messages;
     messages.push_back({Role::kSystem, persona});
 
@@ -369,7 +370,12 @@ std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const
     }
 
     for (const auto& m : window(key)) messages.push_back(m);
-    messages.push_back({Role::kUser, text});
+
+    ChatMessage user_msg;
+    user_msg.role = Role::kUser;
+    user_msg.content = text;
+    user_msg.image_urls = image_urls;
+    messages.push_back(std::move(user_msg));
     return messages;
 }
 
