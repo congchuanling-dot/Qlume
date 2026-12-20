@@ -1,8 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -13,14 +18,19 @@
 #include "qlume/core/agent.hpp"
 #include "qlume/core/backfill.hpp"
 #include "qlume/core/bot.hpp"
+#include "qlume/core/extractor.hpp"
 #include "qlume/core/group_store.hpp"
+#include "qlume/core/loop_guard.hpp"
+#include "qlume/core/media.hpp"
 #include "qlume/core/memory.hpp"
 #include "qlume/core/onebot.hpp"
 #include "qlume/core/policy.hpp"
+#include "qlume/util/string_utils.hpp"
 #include "qlume/net/ai.hpp"
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/persona.hpp"
 #include "qlume/tools/builtin_tools.hpp"
+#include "qlume/tools/web_search_tool.hpp"
 #include "qlume/util/time_utils.hpp"
 
 // Ctrl+C 优雅退出：控制台信号处理只置标志，由主线程完成收尾
@@ -39,6 +49,20 @@ std::string resolve_db_path(const qlume::AppConfig& cfg) {
     return cfg.data_dir + "/qlume.db";
 }
 
+// 粗略判断用户消息是否需要实时联网信息（用于预检索，避免多一轮工具调用）
+bool looks_like_search_query(const std::string& text) {
+    if (text.size() < 2) return false;
+    static const char* kWords[] = {
+        "查一下", "查查", "帮我查", "帮忙查", "搜一下", "搜搜", "搜索", "查找",
+        "最新", "新闻", "资讯", "近况", "最近", "近期", "是不是", "有没有", "了吗",
+        "怎么了", "什么情况", "动态", "消息", "报道", "发生", "进展",
+    };
+    for (const char* w : kWords) {
+        if (text.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // 组装群聊上下文：
 // 1) 最近群消息（带时间、QQ、昵称/群名片、群身份）
 // 2) 当前提问者身份
@@ -50,20 +74,39 @@ std::string build_group_context(qlume::GroupStore& store, qlume::OnebotClient& c
     const std::int64_t group_id = msg.key.peer_id;
     std::string out;
 
-    // 本次触发消息 id 集合：最近群消息里跳过，避免与下方“本次 @ 的消息”重复
-    std::unordered_set<std::int64_t> trigger_ids;
-    for (const auto& t : msg.triggers) {
-        if (t.message_id != 0) trigger_ids.insert(t.message_id);
+    const auto git = cfg.groups.find(group_id);
+    const qlume::GroupConfig* gcfg = (git == cfg.groups.end()) ? nullptr : &git->second;
+    const bool context_enabled = gcfg == nullptr ? true : gcfg->context_enabled;
+    int context_limit = cfg.group_context_limit;
+    int max_chars = cfg.group_context_max_chars;
+    if (gcfg != nullptr) {
+        if (gcfg->context_limit > 0) context_limit = gcfg->context_limit;
+        if (gcfg->context_max_chars > 0) max_chars = gcfg->context_max_chars;
     }
 
-    const auto recent = store.recent(group_id, cfg.group_context_limit);
-    std::string recent_lines;
-    for (const auto& m : recent) {
-        if (m.user_id == self_id) continue;   // 不把机器人自己的发言当作人类上下文
-        if (trigger_ids.count(m.message_id) != 0) continue;
-        recent_lines += qlume::format_group_message_line(m) + "\n";
+    const std::string group_name = client.fetch_group_name(group_id);
+    if (!group_name.empty()) out += "【群名】" + group_name + "\n";
+
+    if (context_enabled) {
+        // 本次触发消息 id 集合：最近群消息里跳过，避免与下方“本次 @ 的消息”重复
+        std::unordered_set<std::int64_t> trigger_ids;
+        for (const auto& t : msg.triggers) {
+            if (t.message_id != 0) trigger_ids.insert(t.message_id);
+        }
+
+        const auto recent = store.recent(group_id, context_limit);
+        std::string recent_lines;
+        for (const auto& m : recent) {
+            if (m.user_id == self_id) continue;   // 不把机器人自己的发言当作人类上下文
+            if (trigger_ids.count(m.message_id) != 0) continue;
+            recent_lines += qlume::format_group_message_line(m) + "\n";
+        }
+        if (max_chars > 0 && static_cast<int>(recent_lines.size()) > max_chars) {
+            recent_lines = "（较早的群消息已截断）\n" +
+                           qlume::truncate_utf8_tail(recent_lines, max_chars);
+        }
+        if (!recent_lines.empty()) out += "【群聊最近消息】\n" + recent_lines;
     }
-    if (!recent_lines.empty()) out += "【群聊最近消息】\n" + recent_lines;
 
     for (const auto& t : msg.triggers) {
         std::string name = t.sender_name;
@@ -153,12 +196,33 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     qlume::Persona persona;
+    qlume::StickerLibrary stickers(cfg->stickers_dir,
+                                   static_cast<std::size_t>((std::max)(0, cfg->max_image_bytes)));
+    qlume::LoopGuard loop_guard(qlume::LoopGuardConfig{
+        cfg->loop_guard_window_secs, cfg->loop_guard_max_triggers,
+        cfg->loop_guard_max_quote_only, cfg->loop_guard_cooldown_secs});
+    std::vector<std::string> image_roots = cfg->local_image_dirs;
+    if (image_roots.empty()) image_roots.push_back(cfg->data_dir + "/images");
     // 通用 Agent 工具包：按配置注册 search_group_history / fetch_url / reposcope / biliscope / web_search
     qlume::ToolRegistry tools;
     qlume::register_builtin_tools(tools, *cfg, store);
+    // 预检索客户端：识别到“查一下/最新/是不是…”时先自动搜一轮，结果直接注入上下文
+    std::unique_ptr<qlume::WebSearchClient> auto_search;
+    if (cfg->web_search.enabled) {
+        std::string search_key;
+        if (!cfg->web_search.api_key_env.empty()) {
+            const char* env = std::getenv(cfg->web_search.api_key_env.c_str());
+            if (env != nullptr) search_key = env;
+        }
+        auto search_client =
+            std::make_unique<qlume::WebSearchClient>(cfg->web_search, search_key);
+        if (search_client->available()) auto_search = std::move(search_client);
+    }
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads,
-                         cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms);
+                         cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms,
+                         cfg->debounce_typing_extend_ms, cfg->debounce_typing_max_ms);
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
+    std::atomic<int> media_seq{0};
 
     // 每个群首次触发时回填一次历史消息；失败后可重试，成功后才永久标记完成
     qlume::GroupBackfillTracker backfill_tracker;
@@ -210,7 +274,10 @@ int main(int argc, char* argv[]) {
         if (role == qlume::SenderRole::kBlocked) return;
 
         // 纯空触发（例如只 @ 没内容且等待超时）不调用 AI
-        if (msg.text.empty() && msg.image_urls.empty() && msg.quoted_message_id == 0) return;
+        if (msg.text.empty() && msg.image_urls.empty() && msg.media.empty() &&
+            msg.forward_ids.empty() && msg.quoted_message_id == 0) {
+            return;
+        }
 
         // 群历史回填（首次触发该群时执行；在 Worker 线程内做网络调用）
         if (is_group) ensure_group_backfilled(msg.key.peer_id);
@@ -222,10 +289,19 @@ int main(int argc, char* argv[]) {
             if (auto d = client.fetch_image_data_url(u)) data_urls.push_back(*d);
             else image_failed = true;
         }
+        std::string quoted_prefix;
         if (msg.quoted_message_id != 0) {
             const auto quoted = client.fetch_quoted_images(msg.quoted_message_id);
             data_urls.insert(data_urls.end(), quoted.data_urls.begin(), quoted.data_urls.end());
             if (quoted.had_images && quoted.data_urls.empty()) image_failed = true;
+            if (auto info = client.fetch_quoted_message(msg.quoted_message_id)) {
+                if (!info->text.empty()) {
+                    const std::string who = info->sender_name.empty()
+                                                ? std::to_string(info->user_id)
+                                                : info->sender_name;
+                    quoted_prefix = "【引用消息】" + who + "：" + info->text + "\n";
+                }
+            }
         }
 
         // 群上下文：结构化消息（QQ/昵称/身份/时间）+ 提问者前后发言
@@ -237,8 +313,109 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        const auto messages = memory.build_prompt(user_id, msg.key, persona.get(cfg->persona_path),
-                                                  msg.text, data_urls, gctx);
+        // 合并转发展开：提取文本并收集转发里的图片（限制数量）
+        for (std::size_t i = 0; i < msg.forward_ids.size() && i < 2; ++i) {
+            if (auto fwd = client.fetch_forward_content(msg.forward_ids[i])) {
+                gctx += "【合并转发内容】\n" + fwd->text + "\n";
+                for (const auto& ref : fwd->image_urls) {
+                    if (data_urls.size() >= 8) break;
+                    if (auto d = client.fetch_image_data_url(ref)) data_urls.push_back(*d);
+                }
+            } else {
+                gctx += "【合并转发】内容获取失败\n";
+            }
+        }
+
+        // 视频/文件/语音附件：下载到临时目录后抽帧或解析文档
+        const std::string tmp_root = cfg->data_dir + "/tmp_media";
+        for (const auto& ref : msg.media) {
+            if (!cfg->extract.enabled) {
+                gctx += "【附件】收到媒体/文件，但解析功能未启用\n";
+                continue;
+            }
+            const auto downloaded =
+                client.download_media(ref, static_cast<std::size_t>((std::max)(0, cfg->extract.max_media_bytes)));
+            if (!downloaded) {
+                gctx += "【附件】媒体/文件下载失败\n";
+                continue;
+            }
+            std::string ext = "bin";
+            const std::size_t dot = downloaded->filename.find_last_of('.');
+            if (dot != std::string::npos && dot + 1 < downloaded->filename.size()) {
+                ext.clear();
+                for (std::size_t k = dot + 1; k < downloaded->filename.size() && ext.size() < 8; ++k) {
+                    const unsigned char c = static_cast<unsigned char>(downloaded->filename[k]);
+                    if (std::isalnum(c)) ext += static_cast<char>(std::tolower(c));
+                }
+                if (ext.empty()) ext = "bin";
+            }
+            const std::string temp_dir =
+                tmp_root + "/" + std::to_string(qlume::now_epoch_seconds()) + "_" +
+                std::to_string(media_seq.fetch_add(1));
+            std::error_code ec;
+            std::filesystem::create_directories(temp_dir, ec);
+            const std::string local_path = temp_dir + "/input." + ext;
+            {
+                std::ofstream out(local_path, std::ios::binary);
+                out.write(downloaded->bytes.data(),
+                          static_cast<std::streamsize>(downloaded->bytes.size()));
+            }
+
+            if (ref.type == qlume::SegmentType::kVideo) {
+                const auto frames =
+                    qlume::extract_media_frames(local_path, temp_dir + "/frames", cfg->extract);
+                if (frames.ok) {
+                    int added = 0;
+                    for (const auto& frame : frames.frames) {
+                        if (data_urls.size() >= 8) break;
+                        std::ifstream in(frame, std::ios::binary);
+                        if (!in) continue;
+                        std::string bytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+                        if (bytes.empty()) continue;
+                        data_urls.push_back("data:image/jpeg;base64," +
+                                            qlume::base64_encode(bytes));
+                        ++added;
+                    }
+                    gctx += "【视频抽帧】已抽取 " + std::to_string(added) + " 帧\n";
+                } else {
+                    gctx += "【视频抽帧失败】" + frames.error + "\n";
+                }
+            } else if (ref.type == qlume::SegmentType::kFile) {
+                const auto doc = qlume::extract_document_text(local_path, cfg->extract);
+                if (doc.ok && !doc.text.empty()) {
+                    gctx += "【附件内容 " + downloaded->filename + "】\n" + doc.text + "\n";
+                } else {
+                    gctx += "【附件解析失败】" + doc.error + "\n";
+                }
+            } else if (ref.type == qlume::SegmentType::kRecord) {
+                gctx += "【语音】收到语音消息（暂未转文字）\n";
+            }
+            std::filesystem::remove_all(temp_dir, ec);
+        }
+
+        const std::string sticker_catalog = stickers.catalog_text();
+        if (!sticker_catalog.empty()) gctx += sticker_catalog;
+
+        std::string persona_path = cfg->persona_path;
+        if (is_group) {
+            const auto git = cfg->groups.find(msg.key.peer_id);
+            if (git != cfg->groups.end() && !git->second.persona_path.empty()) {
+                persona_path = git->second.persona_path;
+            }
+        }
+        const std::string prompt_text = quoted_prefix + msg.text;
+        if (auto_search && !prompt_text.empty() && looks_like_search_query(prompt_text)) {
+            if (auto results = auto_search->search(prompt_text, cfg->web_search.max_results)) {
+                if (!results->empty()) {
+                    gctx += "【实时联网搜索结果（已为你检索，请直接据此回答，不要重复调用 web_search）】\n";
+                    gctx += qlume::WebSearchClient::format_results_for_prompt(*results);
+                    gctx += "\n";
+                }
+            }
+        }
+        const auto messages = memory.build_prompt(user_id, msg.key, persona.get(persona_path),
+                                                  prompt_text, data_urls, gctx);
         // 有工具时走通用 Agent 工具调用循环；失败则回退普通流式对话
         std::optional<std::string> reply;
         std::string ai_error;
@@ -274,14 +451,19 @@ int main(int argc, char* argv[]) {
             bool first_msg = true;
             bool send_aborted = false;
             bool sent_any = false;
-            for (const auto& bubble : qlume::split_bubbles(reply_text, 6)) {
+            const int max_bubbles = cfg->max_bubbles > 0 ? cfg->max_bubbles : 6;
+            for (const auto& bubble :
+                 qlume::split_chat_bubbles(reply_text, max_bubbles, cfg->bubble_soft_chars)) {
                 const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
                 for (const auto& segs : reply_msgs) {
+                    auto parts = qlume::resolve_reply_media(
+                        segs, stickers, image_roots,
+                        static_cast<std::size_t>((std::max)(0, cfg->max_image_bytes)));
+                    if (parts.empty()) continue;
                     if (sent_any && cfg->bubble_interval_ms > 0) {
                         std::this_thread::sleep_for(
                             std::chrono::milliseconds(cfg->bubble_interval_ms));
                     }
-                    auto parts = segs;
                     if (is_group && first_msg && msg.message_id != 0) {
                         parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
                                                      std::to_string(msg.message_id)});
@@ -322,10 +504,11 @@ int main(int argc, char* argv[]) {
 
         // 静默：AI 请求不回（包含 [[noreply]] 即静默，并剥掉正文中的残留标记）
         if (qlume::is_noreply(*reply)) return;
-        const std::string reply_text = qlume::strip_noreply_markers(*reply);
+        const std::string reply_text =
+            qlume::strip_markdown_light(qlume::strip_noreply_markers(*reply));
         if (reply_text.empty()) return;
 
-        const std::string mem_text = msg.text.empty() ? "[图片]" : msg.text;
+        const std::string mem_text = prompt_text.empty() ? "[图片]" : prompt_text;
         memory.record_and_consolidate(ai, msg.key, user_id, mem_text, reply_text);
         memory.save();
 
@@ -333,6 +516,18 @@ int main(int argc, char* argv[]) {
     });
 
     client.set_message_callback([&](const std::string& json_text) {
+        // 撤回通知：从群消息库删除对应消息
+        if (auto recall = qlume::parse_recall_event(json_text)) {
+            if (recall->is_group && recall->group_id > 0) {
+                store.remove_message(recall->group_id, recall->message_id);
+            }
+            return;
+        }
+        // 输入状态通知：交给 BotEngine 调整私聊防抖截止时间
+        if (auto status = qlume::parse_input_status_event(json_text)) {
+            bot.on_input_status(status->user_id, status->event_type);
+            return;
+        }
         auto msg = qlume::parse_message_event(json_text);
         if (!msg) return;
         self_id = msg->self_id;
@@ -344,6 +539,16 @@ int main(int argc, char* argv[]) {
         if (msg->type == qlume::MessageType::kGroup) {
             const auto record = qlume::to_group_message(*msg);
             if (record.group_id > 0 && record.message_id != 0) store.append(record);
+            // 群聊防机器人互刷：只拦截会触发回复的消息
+            if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg)) {
+                std::string reason;
+                if (!loop_guard.allow(msg->peer_id, msg->sender_id, msg->mentioned,
+                                      msg->reply_to_bot, qlume::now_epoch_seconds(), &reason)) {
+                    std::cerr << "[loop_guard] 拦截群 " << msg->peer_id << " 用户 "
+                              << msg->sender_id << "：" << reason << "\n";
+                    return;
+                }
+            }
         }
         bot.on_message(*msg);
     });

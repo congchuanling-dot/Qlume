@@ -30,6 +30,9 @@ public:
     // 追加一条群消息；返回 true 表示新插入，false 表示已存在或失败
     bool append(const GroupMessage& msg);
 
+    // 删除指定消息（撤回通知用）；返回 true 表示确实删除了一条
+    bool remove_message(std::int64_t group_id, std::int64_t message_id);
+
     // 查询某群最近 limit 条消息，按时间正序返回（旧→新）
     std::vector<GroupMessage> recent(std::int64_t group_id, int limit) const;
 
@@ -54,6 +57,7 @@ private:
 
     sqlite3* db_ = nullptr;
     std::string db_path_;
+    bool fts_ready_ = false;
     mutable std::mutex mutex_;
     mutable std::string last_error_;
 };

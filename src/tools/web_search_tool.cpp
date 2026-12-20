@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <iostream>
+#include <unordered_set>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -12,6 +13,7 @@
 #include "qlume/util/json_keys.hpp"
 #include "qlume/util/json_utils.hpp"
 #include "qlume/util/string_utils.hpp"
+#include "qlume/util/time_utils.hpp"
 
 namespace qlume {
 
@@ -288,15 +290,6 @@ bool is_internal_so_url(const std::string& url) {
            url.find("www.so.com/s?") != std::string::npos;
 }
 
-bool is_news_query(const std::string& query) {
-    static const char* kWords[] = {"新闻", "资讯", "最新", "动态", "消息",
-                                   "报道", "快讯", "发布", "热点"};
-    for (const char* w : kWords) {
-        if (query.find(w) != std::string::npos) return true;
-    }
-    return false;
-}
-
 const std::vector<HttpHeader>& html_headers() {
     static const std::vector<HttpHeader> kHeaders = {
         {"User-Agent",
@@ -416,6 +409,129 @@ std::optional<std::vector<SearchResult>> search_so_news(const WebSearchConfig& c
     return out;
 }
 
+// 从问句里提取核心关键词，用于新闻搜索兜底（例如“查一下苍井空是不是又出道了”→“苍井空”）
+std::string simplify_query_for_news(const std::string& query) {
+    std::string s = trim_whitespace(query);
+    static const char* kPrefixes[] = {
+        "帮我查一下", "帮忙查一下", "帮我看看", "帮我查", "帮忙查", "查一下",
+        "查查", "搜一下", "搜搜", "搜索一下", "搜索", "查找", "请问", "麻烦", "你好",
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const char* p : kPrefixes) {
+            const std::string prefix(p);
+            if (s.rfind(prefix, 0) == 0) {
+                s = trim_whitespace(s.substr(prefix.size()));
+                changed = true;
+                break;
+            }
+        }
+    }
+    static const char* kCuts[] = {
+        "是不是", "有没有", "怎么了", "怎么样", "什么情况", "了吗", "吗", "呢", "啊",
+        "最新", "最近", "近期", "近况", "新闻", "消息", "报道", "资讯", "动态",
+        "？", "?", "！", "!", "。", "，", ",",
+    };
+    std::size_t cut = std::string::npos;
+    for (const char* c : kCuts) {
+        const std::size_t pos = s.find(c);
+        if (pos != std::string::npos && pos > 0 && (cut == std::string::npos || pos < cut)) {
+            cut = pos;
+        }
+    }
+    if (cut != std::string::npos) s = trim_whitespace(s.substr(0, cut));
+    if (s.empty()) return trim_whitespace(query);
+    return s;
+}
+
+// 根据摘要里的时间信息估算新鲜度，越新分数越高
+int recency_score(const std::string& snippet) {
+    if (snippet.find("刚刚") != std::string::npos ||
+        snippet.find("分钟前") != std::string::npos) {
+        return 100;
+    }
+    if (snippet.find("小时前") != std::string::npos) return 90;
+    if (snippet.find("天前") != std::string::npos) return 85;
+    if (snippet.find("今天") != std::string::npos ||
+        snippet.find("昨天") != std::string::npos) {
+        return 80;
+    }
+    const std::string now = format_local_time(now_epoch_seconds());
+    if (now.size() >= 7) {
+        const std::string ym = now.substr(0, 7);
+        if (snippet.find(ym) != std::string::npos) return 75;
+        if (now.size() >= 4) {
+            const std::string year = now.substr(0, 4);
+            if (snippet.find(year + "年") != std::string::npos) return 60;
+        }
+    }
+    return 0;
+}
+
+bool is_recency_query(const std::string& query) {
+    static const char* kWords[] = {
+        "最新", "新闻", "资讯", "近况", "最近", "近期", "是不是", "有没有", "了吗",
+        "怎么了", "什么情况", "动态", "消息", "报道", "发生", "进展",
+    };
+    for (const char* w : kWords) {
+        if (query.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// 中文查询：涉及近期动态时先查新闻（提炼关键词），命中近期结果就直接返回；
+// 否则再查通用网页并与新闻合并去重、按新鲜度排序。避免并发请求被搜索站限流。
+std::optional<std::vector<SearchResult>> search_chinese_multi(const WebSearchConfig& cfg,
+                                                              const std::string& query,
+                                                              int count) {
+    std::vector<SearchResult> merged;
+    std::unordered_set<std::string> seen;
+    auto append = [&](const std::optional<std::vector<SearchResult>>& list) {
+        if (!list) return;
+        for (const auto& r : *list) {
+            const std::string key = !r.url.empty() ? r.url : r.title;
+            if (key.empty() || !seen.insert(key).second) continue;
+            merged.push_back(r);
+        }
+    };
+
+    if (is_recency_query(query)) {
+        const std::string news_q = simplify_query_for_news(query);
+        const auto news = search_so_news(cfg, news_q, count);
+        if (news && !news->empty()) {
+            bool has_recent = false;
+            for (const auto& r : *news) {
+                if (recency_score(r.snippet) >= 75) {
+                    has_recent = true;
+                    break;
+                }
+            }
+            if (has_recent) {
+                auto sorted = *news;
+                std::stable_sort(sorted.begin(), sorted.end(),
+                                 [](const SearchResult& a, const SearchResult& b) {
+                                     return recency_score(a.snippet) > recency_score(b.snippet);
+                                 });
+                if (static_cast<int>(sorted.size()) > count) {
+                    sorted.resize(static_cast<std::size_t>(count));
+                }
+                return sorted;
+            }
+            append(news);
+        }
+    }
+
+    append(search_so(cfg, query, count));
+    if (merged.empty()) return std::nullopt;
+    std::stable_sort(merged.begin(), merged.end(),
+                     [](const SearchResult& a, const SearchResult& b) {
+                         return recency_score(a.snippet) > recency_score(b.snippet);
+                     });
+    if (static_cast<int>(merged.size()) > count) merged.resize(static_cast<std::size_t>(count));
+    return merged;
+}
+
 std::optional<std::vector<SearchResult>> execute_search(const WebSearchConfig& cfg,
                                                         const std::string& api_key,
                                                         const std::string& query, int count) {
@@ -426,14 +542,11 @@ std::optional<std::vector<SearchResult>> execute_search(const WebSearchConfig& c
     if (cfg.provider == "brave") return search_brave(cfg, api_key, q, n);
     if (cfg.provider == "searxng") return search_searxng(cfg, q, n);
     if (cfg.provider == "so") {
-        if (is_news_query(q)) return search_so_news(cfg, q, n);
+        if (has_non_ascii(q)) return search_chinese_multi(cfg, q, n);
         return search_so(cfg, q, n);
     }
     if (cfg.provider == "bing") {
-        if (has_non_ascii(q)) {
-            if (is_news_query(q)) return search_so_news(cfg, q, n);
-            return search_so(cfg, q, n);
-        }
+        if (has_non_ascii(q)) return search_chinese_multi(cfg, q, n);
         return search_bing(cfg, q, n);
     }
     return std::nullopt;
@@ -476,14 +589,29 @@ std::optional<std::vector<SearchResult>> WebSearchClient::search(const std::stri
     return execute_search(config_, api_key_, query, count);
 }
 
+std::string WebSearchClient::format_results_for_prompt(
+    const std::vector<SearchResult>& results) {
+    if (results.empty()) return "没有搜索到相关结果。";
+    std::string out;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto& r = results[i];
+        out += "[" + std::to_string(i + 1) + "] " + r.title + "\n";
+        if (!r.url.empty()) out += "URL: " + r.url + "\n";
+        if (!r.snippet.empty()) out += "摘要: " + truncate_text(r.snippet, 600) + "\n";
+        out += "\n";
+    }
+    return out;
+}
+
 void WebSearchClient::register_tools(ToolRegistry& registry) const {
     if (!available()) return;
     ToolSpec spec;
     spec.name = "web_search";
     spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
-        "联网搜索互联网获取最新信息。需要实时信息或你不确定的事实时调用；"
-        "query 是搜索关键词，count 是返回结果数（1-10）。回答时请汇总结果并给出来源链接。";
+        "联网搜索互联网获取最新信息（中文查询会自动同时检索近期新闻并按新鲜度排序）。"
+        "需要实时信息或你不确定的事实时调用；query 用核心关键词即可（可带年份/人名），"
+        "max_results 是返回结果数（1-10）。回答时请汇总结果并给出来源链接。";
     spec.parameters = {
         {"type", "object"},
         {"properties",

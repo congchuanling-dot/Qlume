@@ -92,6 +92,28 @@ std::string serialize_segments_json(const std::vector<MessageSegment>& segments)
                 arr.push_back({{onebot_keys::kType, "reply"},
                                {onebot_keys::kSegmentData, {{onebot_keys::kId, std::to_string(s.message_id)}}}});
                 break;
+            case SegmentType::kForward:
+                arr.push_back({{onebot_keys::kType, "forward"},
+                               {onebot_keys::kSegmentData, {{"id", s.forward_id}}}});
+                break;
+            case SegmentType::kFile:
+                arr.push_back({{onebot_keys::kType, "file"},
+                               {onebot_keys::kSegmentData,
+                                {{onebot_keys::kFile, s.file},
+                                 {onebot_keys::kUrl, s.url},
+                                 {"file_id", s.file_id},
+                                 {onebot_keys::kName, s.name}}}});
+                break;
+            case SegmentType::kVideo:
+                arr.push_back({{onebot_keys::kType, "video"},
+                               {onebot_keys::kSegmentData,
+                                {{onebot_keys::kFile, s.file}, {onebot_keys::kUrl, s.url}}}});
+                break;
+            case SegmentType::kRecord:
+                arr.push_back({{onebot_keys::kType, "record"},
+                               {onebot_keys::kSegmentData,
+                                {{onebot_keys::kFile, s.file}, {onebot_keys::kUrl, s.url}}}});
+                break;
             case SegmentType::kUnknown:
                 break;
         }
@@ -99,24 +121,77 @@ std::string serialize_segments_json(const std::vector<MessageSegment>& segments)
     return arr.dump();
 }
 
-// 把含 [face:id] 标记的文本解析成段（其余为 text 段）
+bool all_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+bool valid_token_id(const std::string& s, bool allow_dash) {
+    if (s.empty() || s.size() > 40) return false;
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || (allow_dash && c == '-');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// 把含 [face:id] / [at:QQ] / [sticker:ID] / [image:path] 标记的文本解析成段
 std::vector<ReplySegment> parse_reply_segments(const std::string& text) {
+    struct Marker {
+        const char* prefix;
+        ReplySegment::Kind kind;
+    };
+    static const Marker kMarkers[] = {
+        {"[face:", ReplySegment::Kind::kFace},
+        {"[at:", ReplySegment::Kind::kAt},
+        {"[sticker:", ReplySegment::Kind::kSticker},
+        {"[image:", ReplySegment::Kind::kImage},
+    };
+
     std::vector<ReplySegment> out;
     std::string cur_text;
     std::size_t i = 0;
     while (i < text.size()) {
-        if (text.compare(i, 6, "[face:") == 0) {
-            const std::size_t end = text.find(']', i + 6);
-            if (end != std::string::npos) {
-                if (!cur_text.empty()) {
-                    out.push_back({ReplySegment::Kind::kText, std::move(cur_text)});
-                    cur_text.clear();
-                }
-                out.push_back({ReplySegment::Kind::kFace, text.substr(i + 6, end - i - 6)});
-                i = end + 1;
-                continue;
+        bool matched = false;
+        for (const auto& marker : kMarkers) {
+            const std::size_t plen = std::char_traits<char>::length(marker.prefix);
+            if (text.compare(i, plen, marker.prefix) != 0) continue;
+            const std::size_t end = text.find(']', i + plen);
+            if (end == std::string::npos) continue;
+            const std::string val =
+                trim_whitespace(text.substr(i + plen, end - i - plen));
+            bool ok = false;
+            switch (marker.kind) {
+                case ReplySegment::Kind::kFace:
+                    ok = !val.empty() && val.size() <= 20;
+                    break;
+                case ReplySegment::Kind::kAt:
+                    ok = val == "all" || (all_digits(val) && val.size() <= 20);
+                    break;
+                case ReplySegment::Kind::kSticker:
+                    ok = valid_token_id(val, true) && val.size() <= 40;
+                    break;
+                case ReplySegment::Kind::kImage:
+                    ok = !val.empty() && val.size() <= 512;
+                    break;
+                default:
+                    break;
             }
+            if (!ok) continue;
+            if (!cur_text.empty()) {
+                out.push_back({ReplySegment::Kind::kText, std::move(cur_text)});
+                cur_text.clear();
+            }
+            out.push_back({marker.kind, val});
+            i = end + 1;
+            matched = true;
+            break;
         }
+        if (matched) continue;
         cur_text += text[i];
         ++i;
     }
@@ -208,9 +283,33 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
             } else if (type == "reply") {
                 s.type = SegmentType::kReply;
                 s.target_id = json_field_i64(data, onebot_keys::kUserId);
+                if (s.target_id == 0) s.target_id = json_field_i64(data, onebot_keys::kQq);
                 s.message_id = json_field_i64(data, onebot_keys::kId);
                 msg.quoted_message_id = s.message_id;
                 if (msg.self_id != 0 && s.target_id == msg.self_id) msg.reply_to_bot = true;
+            } else if (type == "forward") {
+                s.type = SegmentType::kForward;
+                s.forward_id = json_field_str(data, "id");
+                if (s.forward_id.empty()) s.forward_id = json_field_str(data, "res_id");
+                if (s.forward_id.empty()) s.forward_id = json_field_str(data, "file");
+            } else if (type == "file") {
+                s.type = SegmentType::kFile;
+                s.file = json_field_str(data, onebot_keys::kFile);
+                s.url = json_field_str(data, onebot_keys::kUrl);
+                s.file_id = json_field_str(data, "file_id");
+                s.name = json_field_str(data, onebot_keys::kName);
+                if (s.name.empty()) s.name = json_field_str(data, onebot_keys::kFile);
+                if (s.file.empty()) s.file = s.file_id;
+            } else if (type == "video") {
+                s.type = SegmentType::kVideo;
+                s.file = json_field_str(data, onebot_keys::kFile);
+                s.url = json_field_str(data, onebot_keys::kUrl);
+                s.file_id = json_field_str(data, "file_id");
+            } else if (type == "record" || type == "voice") {
+                s.type = SegmentType::kRecord;
+                s.file = json_field_str(data, onebot_keys::kFile);
+                s.url = json_field_str(data, onebot_keys::kUrl);
+                s.file_id = json_field_str(data, "file_id");
             } else {
                 s.type = SegmentType::kUnknown;
             }
@@ -218,6 +317,166 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
         }
     }
     return msg;
+}
+
+std::optional<RecallNotice> parse_recall_event(std::string_view json_text) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_text);
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
+    if (!j.is_object() || json_field_str(j, onebot_keys::kPostType) != "notice") {
+        return std::nullopt;
+    }
+    const std::string notice_type = json_field_str(j, "notice_type");
+    if (notice_type != "group_recall" && notice_type != "friend_recall") {
+        return std::nullopt;
+    }
+    RecallNotice out;
+    out.is_group = notice_type == "group_recall";
+    out.group_id = out.is_group ? json_field_i64(j, onebot_keys::kGroupId) : 0;
+    out.message_id = json_field_i64(j, onebot_keys::kMessageId);
+    out.user_id = json_field_i64(j, onebot_keys::kUserId);
+    if (out.message_id == 0) return std::nullopt;
+    return out;
+}
+
+std::optional<InputStatusNotice> parse_input_status_event(std::string_view json_text) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_text);
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
+    if (!j.is_object() || json_field_str(j, onebot_keys::kPostType) != "notice") {
+        return std::nullopt;
+    }
+    if (json_field_str(j, "notice_type") != "notify" ||
+        json_field_str(j, "sub_type") != "input_status") {
+        return std::nullopt;
+    }
+    InputStatusNotice out;
+    out.user_id = json_field_i64(j, onebot_keys::kUserId);
+    out.event_type = json_field_i64(j, "event_type");
+    if (json_field_str(j, "event_type").empty() && j.find("event_type") == j.end()) {
+        out.event_type = 1;
+    }
+    return out;
+}
+
+std::optional<QuotedMessageInfo> parse_quoted_message(std::string_view data_json) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(data_json);
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
+    if (!j.is_object()) return std::nullopt;
+    QuotedMessageInfo out;
+    nlohmann::json sender = nlohmann::json::object();
+    const auto sender_it = j.find(onebot_keys::kSender);
+    if (sender_it != j.end() && sender_it->is_object()) sender = *sender_it;
+    out.user_id = json_field_i64(sender, onebot_keys::kUserId);
+    if (out.user_id == 0) out.user_id = json_field_i64(j, onebot_keys::kUserId);
+    out.sender_name = json_field_str(sender, onebot_keys::kCard);
+    if (out.sender_name.empty()) out.sender_name = json_field_str(sender, onebot_keys::kNickname);
+    const auto msg_it = j.find(onebot_keys::kMessage);
+    if (msg_it != j.end()) {
+        out.text = summarize_segments_json(*msg_it);
+    } else {
+        out.text = json_field_str(j, onebot_keys::kRawMessage);
+    }
+    return out;
+}
+
+std::vector<ForwardNode> parse_forward_nodes(std::string_view data_json) {
+    std::vector<ForwardNode> out;
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(data_json);
+    } catch (const nlohmann::json::exception&) {
+        return out;
+    }
+    if (!j.is_object()) return out;
+    const nlohmann::json* arr = nullptr;
+    const auto msg_it = j.find("messages");
+    if (msg_it != j.end() && msg_it->is_array()) arr = &(*msg_it);
+    if (arr == nullptr) {
+        const auto alt_it = j.find(onebot_keys::kMessage);
+        if (alt_it != j.end() && alt_it->is_array()) arr = &(*alt_it);
+    }
+    if (arr == nullptr) return out;
+
+    for (const auto& node : *arr) {
+        if (!node.is_object()) continue;
+        if (out.size() >= 80) break;
+        ForwardNode n;
+        nlohmann::json sender = nlohmann::json::object();
+        const auto sender_it = node.find(onebot_keys::kSender);
+        if (sender_it != node.end() && sender_it->is_object()) sender = *sender_it;
+        n.user_id = json_field_i64(sender, onebot_keys::kUserId);
+        if (n.user_id == 0) n.user_id = json_field_i64(node, onebot_keys::kUserId);
+        n.sender_name = json_field_str(sender, onebot_keys::kCard);
+        if (n.sender_name.empty()) n.sender_name = json_field_str(sender, onebot_keys::kNickname);
+        const auto m_it = node.find(onebot_keys::kMessage);
+        if (m_it != node.end()) {
+            n.text = summarize_segments_json(*m_it);
+            if (m_it->is_array()) {
+                for (const auto& seg : *m_it) {
+                    if (!seg.is_object()) continue;
+                    const std::string type = json_field_str(seg, onebot_keys::kType);
+                    nlohmann::json data = nlohmann::json::object();
+                    const auto d_it = seg.find(onebot_keys::kSegmentData);
+                    if (d_it != seg.end() && d_it->is_object()) data = *d_it;
+                    if (type == "image") {
+                        std::string ref = json_field_str(data, onebot_keys::kUrl);
+                        if (ref.empty()) ref = json_field_str(data, onebot_keys::kFile);
+                        if (!ref.empty()) n.image_refs.push_back(ref);
+                    } else if (type == "forward") {
+                        std::string id = json_field_str(data, "id");
+                        if (id.empty()) id = json_field_str(data, "res_id");
+                        if (id.empty()) id = json_field_str(data, onebot_keys::kFile);
+                        if (!id.empty()) n.nested_forward_ids.push_back(id);
+                    }
+                }
+            }
+        } else {
+            n.text = json_field_str(node, "content");
+        }
+        out.push_back(std::move(n));
+    }
+    return out;
+}
+
+std::vector<MediaRef> media_refs_of(const IncomingMessage& msg) {
+    std::vector<MediaRef> out;
+    for (const auto& s : msg.segments) {
+        if (s.type != SegmentType::kFile && s.type != SegmentType::kVideo &&
+            s.type != SegmentType::kRecord) {
+            continue;
+        }
+        MediaRef ref;
+        ref.type = s.type;
+        ref.url = s.url;
+        ref.file = s.file;
+        ref.file_id = s.file_id;
+        ref.name = s.name;
+        if (!ref.url.empty() || !ref.file.empty() || !ref.file_id.empty()) {
+            out.push_back(std::move(ref));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> forward_ids_of(const IncomingMessage& msg) {
+    std::vector<std::string> out;
+    for (const auto& s : msg.segments) {
+        if (s.type == SegmentType::kForward && !s.forward_id.empty()) {
+            out.push_back(s.forward_id);
+        }
+    }
+    return out;
 }
 
 std::optional<GroupMessage> parse_group_message(std::string_view json_text) {
@@ -310,6 +569,18 @@ std::string format_segments(const std::vector<MessageSegment>& segments) {
             case SegmentType::kFace:
                 out += "[表情]";
                 break;
+            case SegmentType::kForward:
+                out += "[合并转发]";
+                break;
+            case SegmentType::kFile:
+                out += "[文件]";
+                break;
+            case SegmentType::kVideo:
+                out += "[视频]";
+                break;
+            case SegmentType::kRecord:
+                out += "[语音]";
+                break;
             case SegmentType::kReply:
             case SegmentType::kUnknown:
                 break;
@@ -359,8 +630,8 @@ std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int 
     };
 
     for (auto& seg : parse_reply_segments(text)) {
-        if (seg.kind == ReplySegment::Kind::kFace) {
-            const std::size_t len = seg.data.size() + 8;   // "[face:…]" 的近似长度
+        if (seg.kind != ReplySegment::Kind::kText) {
+            const std::size_t len = seg.data.size() + 8;   // 特殊标记的近似长度
             if (cur_len + len > static_cast<std::size_t>(limit) && !cur.empty()) flush();
             cur.push_back(std::move(seg));
             cur_len += len;
@@ -437,6 +708,35 @@ std::string strip_noreply_markers(const std::string& reply) {
     return trim_chars(out, " \n\r\t`\"'");
 }
 
+std::string strip_markdown_light(const std::string& text) {
+    std::string out;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t nl = text.find('\n', start);
+        std::string line = (nl == std::string::npos) ? text.substr(start)
+                                                     : text.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string trimmed = trim_whitespace(line);
+        if (trimmed.rfind("```", 0) != 0) {
+            // 去掉行内粗体标记 **，不处理其它 Markdown 语法
+            std::string cleaned;
+            for (std::size_t i = 0; i < line.size();) {
+                if (i + 1 < line.size() && line[i] == '*' && line[i + 1] == '*') {
+                    i += 2;
+                    continue;
+                }
+                cleaned += line[i];
+                ++i;
+            }
+            if (!out.empty()) out += '\n';
+            out += cleaned;
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    return trim_chars(out, " \n\r\t");
+}
+
 std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles) {
     std::vector<std::string> parts;
     std::size_t start = 0;
@@ -461,6 +761,155 @@ std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles
         parts.push_back(trim_chars(tail, " \n\r\t`\"'"));
     }
     return parts;
+}
+
+namespace {
+
+std::size_t utf8_char_count(const std::string& text) {
+    std::size_t n = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+std::size_t utf8_char_bytes(unsigned char lead) {
+    if ((lead & 0x80) == 0) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+std::vector<std::string> split_by_char_limit(const std::string& text, int max_chars) {
+    std::vector<std::string> out;
+    if (max_chars <= 0) {
+        if (!text.empty()) out.push_back(text);
+        return out;
+    }
+    std::size_t start = 0;
+    std::size_t i = 0;
+    int count = 0;
+    while (i < text.size()) {
+        std::size_t len = utf8_char_bytes(static_cast<unsigned char>(text[i]));
+        if (i + len > text.size()) len = 1;
+        if (count >= max_chars) {
+            out.push_back(text.substr(start, i - start));
+            start = i;
+            count = 0;
+        }
+        i += len;
+        ++count;
+    }
+    if (start < text.size()) out.push_back(text.substr(start));
+    return out;
+}
+
+// 按中英文句末标点拆句，保留标点
+std::vector<std::string> split_sentences(const std::string& text) {
+    static const char* kEnds[] = {"。", "！", "？", "!", "?", "；", ";", "…"};
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        std::size_t matched = 0;
+        for (const char* e : kEnds) {
+            const std::size_t elen = std::char_traits<char>::length(e);
+            if (text.compare(i, elen, e) == 0) {
+                matched = elen;
+                break;
+            }
+        }
+        if (matched > 0) {
+            const std::size_t end = i + matched;
+            const std::string part = trim_whitespace(text.substr(start, end - start));
+            if (!part.empty()) out.push_back(part);
+            start = end;
+            i = end;
+            continue;
+        }
+        i += utf8_char_bytes(static_cast<unsigned char>(text[i]));
+    }
+    if (start < text.size()) {
+        const std::string part = trim_whitespace(text.substr(start));
+        if (!part.empty()) out.push_back(part);
+    }
+    if (out.empty() && !trim_whitespace(text).empty()) out.push_back(trim_whitespace(text));
+    return out;
+}
+
+}  // namespace
+
+std::vector<std::string> split_chat_bubbles(const std::string& reply, int max_bubbles,
+                                            int soft_chars) {
+    if (reply.find("[[split]]") != std::string::npos) {
+        return split_bubbles(reply, max_bubbles);
+    }
+    const std::string trimmed = trim_chars(reply, " \n\r\t");
+    if (trimmed.empty()) return {};
+    if (soft_chars <= 0 || static_cast<int>(utf8_char_count(trimmed)) <= soft_chars) {
+        return {trimmed};
+    }
+
+    // 先按段落拆，再把过长段落按句子/字数拆成单元
+    std::vector<std::string> units;
+    std::size_t start = 0;
+    while (start <= trimmed.size()) {
+        const std::size_t nl = trimmed.find('\n', start);
+        const std::string line = trim_whitespace(
+            nl == std::string::npos ? trimmed.substr(start) : trimmed.substr(start, nl - start));
+        if (!line.empty()) {
+            if (static_cast<int>(utf8_char_count(line)) <= soft_chars) {
+                units.push_back(line);
+            } else {
+                for (const auto& sent : split_sentences(line)) {
+                    if (static_cast<int>(utf8_char_count(sent)) <= soft_chars) {
+                        units.push_back(sent);
+                    } else {
+                        for (auto& chunk : split_by_char_limit(sent, soft_chars)) {
+                            const std::string t = trim_whitespace(chunk);
+                            if (!t.empty()) units.push_back(t);
+                        }
+                    }
+                }
+            }
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    if (units.empty()) return {trimmed};
+
+    // 把单元合并成尽量接近 soft_chars 的气泡
+    std::vector<std::string> bubbles;
+    std::string cur;
+    int cur_len = 0;
+    for (const auto& unit : units) {
+        const int ulen = static_cast<int>(utf8_char_count(unit));
+        if (cur.empty()) {
+            cur = unit;
+            cur_len = ulen;
+        } else if (cur_len + 1 + ulen <= soft_chars) {
+            cur += '\n';
+            cur += unit;
+            cur_len += 1 + ulen;
+        } else {
+            bubbles.push_back(cur);
+            cur = unit;
+            cur_len = ulen;
+        }
+    }
+    if (!cur.empty()) bubbles.push_back(cur);
+
+    if (max_bubbles > 0 && static_cast<int>(bubbles.size()) > max_bubbles) {
+        std::string tail;
+        for (std::size_t i = static_cast<std::size_t>(max_bubbles - 1); i < bubbles.size(); ++i) {
+            if (!tail.empty()) tail += '\n';
+            tail += bubbles[i];
+        }
+        bubbles.resize(static_cast<std::size_t>(max_bubbles - 1));
+        bubbles.push_back(tail);
+    }
+    return bubbles;
 }
 
 }  // namespace qlume

@@ -47,6 +47,16 @@ std::string trim_chars(std::string_view text, std::string_view chars) {
     return std::string(text.substr(b, e - b));
 }
 
+std::string truncate_utf8_tail(const std::string& text, int max_bytes) {
+    if (max_bytes <= 0 || static_cast<int>(text.size()) <= max_bytes) return text;
+    std::size_t start = text.size() - static_cast<std::size_t>(max_bytes);
+    while (start < text.size() &&
+           (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
+        ++start;
+    }
+    return text.substr(start);
+}
+
 std::string to_lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;

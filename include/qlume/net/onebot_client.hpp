@@ -23,6 +23,18 @@ struct ImageFetchResult {
     std::vector<std::string> data_urls;
 };
 
+// 下载后的通用媒体附件
+struct DownloadedMedia {
+    std::string bytes;
+    std::string filename;
+};
+
+// 合并转发展开结果（递归展开后的可读文本 + 图片引用）
+struct ForwardContent {
+    std::string text;
+    std::vector<std::string> image_urls;
+};
+
 // 群成员信息（用于身份/昵称兜底）
 struct MemberInfo {
     std::int64_t user_id = 0;
@@ -65,6 +77,20 @@ public:
     // 拉取被引用（回复）消息中的图片并转 base64 data URL；message_id 为被引用消息 id
     // 注意：message_id 为有符号值，负值合法，只有 0 才视为无效
     ImageFetchResult fetch_quoted_images(std::int64_t message_id) const;
+
+    // 拉取被引用消息的文本与发送者信息
+    std::optional<QuotedMessageInfo> fetch_quoted_message(std::int64_t message_id) const;
+
+    // 递归展开合并转发（get_forward_msg），深度/节点/字符有上限
+    std::optional<ForwardContent> fetch_forward_content(const std::string& forward_id,
+                                                        int depth = 0) const;
+
+    // 下载视频/文件/语音等媒体附件（优先用消息自带 url，否则通过 get_file 解析）
+    std::optional<DownloadedMedia> download_media(const MediaRef& ref,
+                                                  std::size_t max_bytes = 20 * 1024 * 1024) const;
+
+    // 查询群名（带 TTL 缓存，失败返回空字符串）
+    std::string fetch_group_name(std::int64_t group_id) const;
 
     // 拉取群消息历史（get_group_msg_history）。
     // anchor_message_id 为 0 时从最新消息开始；非 0 时以其为锚点翻页，
@@ -138,6 +164,14 @@ private:
     };
     mutable std::mutex member_cache_mutex_;
     mutable std::unordered_map<std::string, MemberCacheEntry> member_cache_;
+
+    // 群名缓存：key = group_id，TTL 10 分钟
+    struct GroupNameCacheEntry {
+        std::string name;
+        std::chrono::steady_clock::time_point expires;
+    };
+    mutable std::mutex group_name_mutex_;
+    mutable std::unordered_map<std::int64_t, GroupNameCacheEntry> group_name_cache_;
 };
 
 }  // namespace qlume

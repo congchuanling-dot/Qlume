@@ -27,6 +27,9 @@ std::size_t count_occurrences(std::string_view text, std::string_view needle);
 // 按长度上限切分纯文本：标点优先、UTF-8 码点边界兜底，每段不超过 limit 字节
 std::vector<std::string> split_text_by_limit(const std::string& text, int limit);
 
+// 只保留文本末尾不超过 max_bytes 字节（不切断 UTF-8 码点），用于上下文窗口裁剪
+std::string truncate_utf8_tail(const std::string& text, int max_bytes);
+
 // ---- 编码转换 ----
 
 // UTF-8 std::string → 宽字符（WinHTTP 宽字符 API 用）

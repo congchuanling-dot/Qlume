@@ -90,6 +90,19 @@ int main() {
         assert(underscore_hits.size() == 1 && underscore_hits[0].message_id == 302);
         assert(store.search_messages(1003, "不存在的内容", 0, 0, 10).empty());
 
+        // 3 个字符以上走 FTS5 trigram 索引
+        auto fts_hits = store.search_messages(1003, "天气很好", 0, 0, 10);
+        assert(fts_hits.size() == 1 && fts_hits[0].message_id == 301);
+        auto fts_hits2 = store.search_messages(1003, "适合出门", 0, 0, 10);
+        assert(fts_hits2.size() == 1 && fts_hits2[0].message_id == 302);
+
+        // 撤回：删除消息后 LIKE/FTS 都查不到
+        assert(store.remove_message(1003, 301));
+        assert(!store.remove_message(1003, 301));   // 已不存在
+        assert(store.search_messages(1003, "天气很好", 0, 0, 10).empty());
+        assert(store.search_messages(1003, "100%", 0, 0, 10).empty());
+        assert(store.recent(1003, 10).size() == 2);
+
         // 同一秒内按 message_seq 区分先后：seq=6 的消息在 seq=5 之后
         auto same_sec_a = make_msg(1002, 201, 11, 1010, "same-a");
         same_sec_a.message_seq = 5;
@@ -109,6 +122,9 @@ int main() {
         auto recent = reopened.recent(1001, 10);
         assert(recent.size() == 3);
         assert(recent[0].content == "a" && recent[2].content == "c");
+        // 重开后 FTS 索引仍可用
+        auto hits = reopened.search_messages(1003, "适合出门", 0, 0, 10);
+        assert(hits.size() == 1 && hits[0].message_id == 302);
     }
 
     // 内存数据库：不落盘也能正常增查

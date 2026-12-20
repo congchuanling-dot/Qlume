@@ -13,6 +13,7 @@ target_include_directories(qlume_sqlite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third
 target_compile_definitions(qlume_sqlite PRIVATE
     SQLITE_THREADSAFE=1
     SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_ENABLE_FTS5
 )
 if(MSVC)
     # 第三方 C 源码关闭警告，业务代码的 /W4 不受影响
@@ -32,6 +33,9 @@ add_library(qlume_util STATIC
     src/util/validation_utils.cpp
     src/core/policy.cpp
     src/core/backfill.cpp
+    src/core/loop_guard.cpp
+    src/core/media.cpp
+    src/core/extractor.cpp
 )
 target_include_directories(qlume_util PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party

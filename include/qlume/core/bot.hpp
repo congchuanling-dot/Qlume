@@ -53,6 +53,8 @@ struct TriggerInfo {
     std::string text;                     // 触发文本 + 后续补充合并（用于本轮提问）
     std::vector<FollowupMessage> followups;   // 触发后同一人的补充消息
     std::vector<std::string> image_urls;      // 触发及补充消息携带的图片地址
+    std::vector<MediaRef> media;              // 视频/文件/语音等附件
+    std::vector<std::string> forward_ids;     // 合并转发 id
 };
 
 // 防抖合并后投递给上层的任务信息（也是 MergeCallback 的参数）
@@ -65,8 +67,18 @@ struct MergedMessage {
     std::int64_t quoted_message_id = 0;   // 最后一条触发消息引用（回复）的原消息 id
     std::string text;                     // 合并后的纯文本
     std::vector<std::string> image_urls;  // 消息直接携带的图片地址
+    std::vector<MediaRef> media;          // 消息携带的视频/文件/语音
+    std::vector<std::string> forward_ids; // 消息携带的合并转发 id
     std::vector<TriggerInfo> triggers;    // 本轮所有触发者条目（含补充消息）
 };
+
+// 根据输入状态信号调整防抖截止时间；返回是否发生变化。
+// event_type: 1=打字 3=语音输入 0/2=停止输入；停止输入会收紧过长的等待。
+bool apply_typing_signal(std::chrono::steady_clock::time_point now,
+                         std::chrono::steady_clock::time_point first_at,
+                         std::chrono::steady_clock::time_point current_deadline,
+                         int event_type, int extend_ms, int typing_max_ms, bool media_only,
+                         std::chrono::steady_clock::time_point& out_deadline);
 
 // 业务引擎：触发判定、防抖合并、Worker 池调度、每会话串行
 class BotEngine {
@@ -75,7 +87,8 @@ public:
     using MergeCallback = std::function<void(const MergedMessage&)>;
 
     BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2,
-              int incomplete_wait_ms = 2000, int incomplete_max_wait_ms = 6000);
+              int incomplete_wait_ms = 2000, int incomplete_max_wait_ms = 6000,
+              int typing_extend_ms = 5500, int typing_max_ms = 20000);
     ~BotEngine();
 
     BotEngine(const BotEngine&) = delete;
@@ -85,6 +98,9 @@ public:
 
     // 收到一条消息后的入口：触发判定 + 写入/续接防抖缓冲
     void on_message(const IncomingMessage& msg);
+
+    // 收到输入状态通知：对匹配私聊会话的待处理条目延长/收紧等待
+    void on_input_status(std::int64_t user_id, std::int64_t event_type);
 
     // 停止调度线程与 Worker 池。
     // wait_ms < 0 时等待所有在途任务结束；否则最多等待 wait_ms 毫秒。
@@ -103,6 +119,8 @@ private:
         std::chrono::steady_clock::time_point last_at;
         bool awaiting_more = false;   // 最近一次判断为“没说完”，等待补充
         bool ready_now = false;       // 补充后刚刚说完整，立即到期
+        bool has_deadline_override = false;   // 输入态信号调整后的截止时间
+        std::chrono::steady_clock::time_point override_deadline;
     };
 
     struct Pending {
@@ -119,6 +137,8 @@ private:
     int debounce_max_ms_;
     int incomplete_wait_ms_;
     int incomplete_max_wait_ms_;
+    int typing_extend_ms_;
+    int typing_max_ms_;
 
     mutable std::mutex mutex_;      // mutable：供 const 方法加锁
     std::condition_variable cv_;       // 调度线程等待

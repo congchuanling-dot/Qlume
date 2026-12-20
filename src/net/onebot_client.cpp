@@ -1,6 +1,7 @@
 #include "qlume/net/onebot_client.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <vector>
 
@@ -198,9 +199,17 @@ nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
         } else if (s.kind == ReplySegment::Kind::kFace) {
             arr.push_back({{onebot_keys::kType, "face"},
                            {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
-        } else {
+        } else if (s.kind == ReplySegment::Kind::kAt) {
+            arr.push_back({{onebot_keys::kType, "at"},
+                           {onebot_keys::kData, {{onebot_keys::kQq, s.data}}}});
+        } else if (s.kind == ReplySegment::Kind::kImage) {
+            arr.push_back({{onebot_keys::kType, "image"},
+                           {onebot_keys::kData, {{onebot_keys::kFile, s.data}}}});
+        } else if (s.kind == ReplySegment::Kind::kReply) {
             arr.push_back({{onebot_keys::kType, "reply"},
                            {onebot_keys::kData, {{onebot_keys::kId, s.data}}}});
+        } else {
+            // 未解析的表情包占位不发送
         }
     }
     return arr;
@@ -492,6 +501,155 @@ std::optional<MemberInfo> OnebotClient::fetch_member_info(std::int64_t group_id,
 std::string OnebotClient::fetch_member_role(std::int64_t group_id, std::int64_t user_id) const {
     const auto info = fetch_member_info(group_id, user_id);
     return info ? info->role : std::string{};
+}
+
+std::optional<QuotedMessageInfo> OnebotClient::fetch_quoted_message(
+    std::int64_t message_id) const {
+    if (message_id == 0 || http_url_.empty()) return std::nullopt;
+    nlohmann::json req;
+    req[onebot_keys::kMessageId] = message_id;
+    const auto resp = http_post_json(http_url_ + "/get_msg", req.dump(), http_access_token_);
+    if (!resp) return std::nullopt;
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return std::nullopt;
+    return parse_quoted_message(data->dump());
+}
+
+std::optional<ForwardContent> OnebotClient::fetch_forward_content(
+    const std::string& forward_id, int depth) const {
+    if (forward_id.empty() || http_url_.empty() || depth > 3) return std::nullopt;
+    nlohmann::json req;
+    req["id"] = forward_id;
+    const auto resp =
+        http_post_json(http_url_ + "/get_forward_msg", req.dump(), http_access_token_);
+    if (!resp) return std::nullopt;
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return std::nullopt;
+    const auto nodes = parse_forward_nodes(data->dump());
+    if (nodes.empty()) return std::nullopt;
+
+    ForwardContent out;
+    int node_count = 0;
+    constexpr std::size_t kMaxChars = 8000;
+    std::function<void(const std::vector<ForwardNode>&, int)> append;
+    append = [&](const std::vector<ForwardNode>& list, int level) {
+        for (const auto& n : list) {
+            if (node_count >= 80 || out.text.size() >= kMaxChars) break;
+            const std::string name =
+                n.sender_name.empty() ? std::to_string(n.user_id) : n.sender_name;
+            std::string line;
+            line.append(static_cast<std::size_t>(level * 2), ' ');
+            line += name + "：" + n.text;
+            if (out.text.size() + line.size() + 1 > kMaxChars) {
+                out.text += "...（转发内容过长已截断）\n";
+                break;
+            }
+            out.text += line + "\n";
+            ++node_count;
+            for (const auto& ref : n.image_refs) {
+                if (out.image_urls.size() < 8) out.image_urls.push_back(ref);
+            }
+            for (const auto& nested_id : n.nested_forward_ids) {
+                if (depth + 1 > 3) continue;
+                if (auto sub = fetch_forward_content(nested_id, depth + 1)) {
+                    for (const auto& sub_line : split_text_by_limit(sub->text, 4000)) {
+                        if (out.text.size() + sub_line.size() + 2 > kMaxChars) break;
+                        for (std::size_t pos = 0; pos < sub_line.size();) {
+                            const std::size_t nl = sub_line.find('\n', pos);
+                            const std::string part =
+                                nl == std::string::npos ? sub_line.substr(pos)
+                                                        : sub_line.substr(pos, nl - pos);
+                            out.text.append(static_cast<std::size_t>((level + 1) * 2), ' ');
+                            out.text += part;
+                            out.text += '\n';
+                            if (nl == std::string::npos) break;
+                            pos = nl + 1;
+                        }
+                    }
+                    for (const auto& ref : sub->image_urls) {
+                        if (out.image_urls.size() < 8) out.image_urls.push_back(ref);
+                    }
+                }
+            }
+        }
+    };
+    append(nodes, 0);
+    if (out.text.empty()) return std::nullopt;
+    return out;
+}
+
+std::optional<DownloadedMedia> OnebotClient::download_media(const MediaRef& ref,
+                                                            std::size_t max_bytes) const {
+    std::string url = ref.url;
+    std::string filename = ref.name;
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+        url.clear();
+        if (http_url_.empty()) return std::nullopt;
+        nlohmann::json req;
+        if (!ref.file.empty()) req[onebot_keys::kFile] = ref.file;
+        if (!ref.file_id.empty()) req["file_id"] = ref.file_id;
+        const auto resp = http_post_json(http_url_ + "/get_file", req.dump(), http_access_token_);
+        if (resp) {
+            const auto data = parse_action_data(*resp);
+            if (data && data->is_object()) {
+                url = json_field_str(*data, onebot_keys::kUrl);
+                if (url.empty()) url = json_field_str(*data, onebot_keys::kFile);
+                if (filename.empty()) filename = json_field_str(*data, "file_name");
+            }
+        }
+        if ((url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) &&
+            !ref.file.empty()) {
+            nlohmann::json img_req;
+            img_req[onebot_keys::kFile] = ref.file;
+            const auto img_resp =
+                http_post_json(http_url_ + "/get_image", img_req.dump(), http_access_token_);
+            if (img_resp) {
+                const auto data = parse_action_data(*img_resp);
+                if (data && data->is_object()) {
+                    url = json_field_str(*data, onebot_keys::kUrl);
+                }
+            }
+        }
+    }
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return std::nullopt;
+
+    const auto bytes = http_get_bytes(url);
+    if (!bytes || bytes->empty()) return std::nullopt;
+    if (max_bytes > 0 && bytes->size() > max_bytes) return std::nullopt;
+    if (filename.empty()) {
+        const std::size_t q = url.find_first_of("?#");
+        const std::string base = q == std::string::npos ? url : url.substr(0, q);
+        const std::size_t slash = base.find_last_of('/');
+        filename = slash == std::string::npos ? std::string{"media.bin"}
+                                              : base.substr(slash + 1);
+    }
+    return DownloadedMedia{*bytes, filename};
+}
+
+std::string OnebotClient::fetch_group_name(std::int64_t group_id) const {
+    if (group_id <= 0 || http_url_.empty()) return {};
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(group_name_mutex_);
+        const auto it = group_name_cache_.find(group_id);
+        if (it != group_name_cache_.end() && it->second.expires > now) {
+            return it->second.name;
+        }
+    }
+    nlohmann::json req;
+    req[onebot_keys::kGroupId] = group_id;
+    const auto resp =
+        http_post_json(http_url_ + "/get_group_info", req.dump(), http_access_token_);
+    if (!resp) return {};
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return {};
+    const std::string name = json_field_str(*data, "group_name");
+    if (!name.empty()) {
+        std::lock_guard<std::mutex> lock(group_name_mutex_);
+        group_name_cache_[group_id] = GroupNameCacheEntry{
+            name, now + std::chrono::minutes(10)};
+    }
+    return name;
 }
 
 void OnebotClient::cleanup() {

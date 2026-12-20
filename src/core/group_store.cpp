@@ -16,6 +16,14 @@ constexpr const char* kSelectColumns =
     "nickname, card, role, title, content, segments_json";
 
 // 读取文本列（NULL 视为空串）
+int utf8_codepoints(const std::string& s) {
+    int n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
 std::string column_text(sqlite3_stmt* stmt, int index) {
     const unsigned char* p = sqlite3_column_text(stmt, index);
     if (p == nullptr) return {};
@@ -95,6 +103,43 @@ GroupStore::GroupStore(std::string db_path) : db_path_(std::move(db_path)) {
                   "ON group_messages(group_id, user_id, time);")) {
         sqlite3_close(db_);
         db_ = nullptr;
+        return;
+    }
+
+    // FTS5 全文索引（trigram 分词，支持中文子串搜索）；不可用时退回 LIKE
+    if (exec_sql("CREATE VIRTUAL TABLE IF NOT EXISTS group_messages_fts USING fts5("
+                 "content, content='group_messages', content_rowid='rowid', "
+                 "tokenize='trigram');") &&
+        exec_sql("CREATE TRIGGER IF NOT EXISTS trg_gm_fts_ai AFTER INSERT ON group_messages "
+                 "BEGIN INSERT INTO group_messages_fts(rowid, content) "
+                 "VALUES (new.rowid, new.content); END;") &&
+        exec_sql("CREATE TRIGGER IF NOT EXISTS trg_gm_fts_ad AFTER DELETE ON group_messages "
+                 "BEGIN INSERT INTO group_messages_fts(group_messages_fts, rowid, content) "
+                 "VALUES ('delete', old.rowid, old.content); END;") &&
+        exec_sql("CREATE TRIGGER IF NOT EXISTS trg_gm_fts_au AFTER UPDATE ON group_messages "
+                 "BEGIN INSERT INTO group_messages_fts(group_messages_fts, rowid, content) "
+                 "VALUES ('delete', old.rowid, old.content); "
+                 "INSERT INTO group_messages_fts(rowid, content) "
+                 "VALUES (new.rowid, new.content); END;")) {
+        fts_ready_ = true;
+        // 首次启用 FTS 或索引与主表不一致时重建索引
+        int gm_count = 0;
+        int fts_count = 0;
+        sqlite3_stmt* s1 = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT count(*) FROM group_messages;", -1, &s1, nullptr) ==
+            SQLITE_OK) {
+            if (sqlite3_step(s1) == SQLITE_ROW) gm_count = sqlite3_column_int(s1, 0);
+            sqlite3_finalize(s1);
+        }
+        sqlite3_stmt* s2 = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT count(*) FROM group_messages_fts;", -1, &s2,
+                               nullptr) == SQLITE_OK) {
+            if (sqlite3_step(s2) == SQLITE_ROW) fts_count = sqlite3_column_int(s2, 0);
+            sqlite3_finalize(s2);
+        }
+        if (gm_count != fts_count) {
+            exec_sql("INSERT INTO group_messages_fts(group_messages_fts) VALUES('rebuild');");
+        }
     }
 }
 
@@ -166,6 +211,25 @@ bool GroupStore::append(const GroupMessage& msg) {
     return inserted;
 }
 
+bool GroupStore::remove_message(std::int64_t group_id, std::int64_t message_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ == nullptr) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_,
+                           "DELETE FROM group_messages WHERE group_id = ? AND message_id = ?;",
+                           -1, &stmt, nullptr) != SQLITE_OK) {
+        last_error_ = sqlite3_errmsg(db_);
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, group_id);
+    sqlite3_bind_int64(stmt, 2, message_id);
+    const int rc = sqlite3_step(stmt);
+    const bool removed = rc == SQLITE_DONE && sqlite3_changes(db_) > 0;
+    if (rc != SQLITE_DONE) last_error_ = sqlite3_errmsg(db_);
+    sqlite3_finalize(stmt);
+    return removed;
+}
+
 std::vector<GroupMessage> GroupStore::recent(std::int64_t group_id, int limit) const {
     std::vector<GroupMessage> out;
     if (limit <= 0) return out;
@@ -214,6 +278,49 @@ std::vector<GroupMessage> GroupStore::search_messages(std::int64_t group_id,
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (db_ == nullptr) return out;
+
+    // 3 个字符以上优先走 FTS5 trigram 子串索引；短查询或 FTS 不可用时退回 LIKE
+    if (fts_ready_ && utf8_codepoints(keyword) >= 3) {
+        std::string fts_query = "\"";
+        for (char c : keyword) {
+            if (c == '"') fts_query += "\"\"";
+            else fts_query += c;
+        }
+        fts_query += "\"";
+        std::string fts_sql =
+            "SELECT m.group_id, m.message_id, m.user_id, m.time, m.message_seq, "
+            "m.nickname, m.card, m.role, m.title, m.content, m.segments_json "
+            "FROM group_messages m JOIN group_messages_fts "
+            "ON m.rowid = group_messages_fts.rowid "
+            "WHERE group_messages_fts MATCH ? AND m.group_id = ?";
+        if (filter_user_id > 0) fts_sql += " AND m.user_id = ?";
+        if (since_time > 0) fts_sql += " AND m.time >= ?";
+        fts_sql += " ORDER BY m.time DESC, m.message_seq DESC, m.rowid DESC LIMIT ?;";
+        sqlite3_stmt* fstmt = nullptr;
+        if (sqlite3_prepare_v2(db_, fts_sql.c_str(), -1, &fstmt, nullptr) == SQLITE_OK) {
+            int fi = 1;
+            bind_text(fstmt, fi++, fts_query);
+            sqlite3_bind_int64(fstmt, fi++, group_id);
+            if (filter_user_id > 0) sqlite3_bind_int64(fstmt, fi++, filter_user_id);
+            if (since_time > 0) sqlite3_bind_int64(fstmt, fi++, since_time);
+            sqlite3_bind_int(fstmt, fi, limit);
+            bool failed = false;
+            while (true) {
+                const int rc = sqlite3_step(fstmt);
+                if (rc == SQLITE_ROW) {
+                    out.push_back(read_row(fstmt));
+                } else if (rc == SQLITE_DONE) {
+                    break;
+                } else {
+                    failed = true;
+                    break;
+                }
+            }
+            sqlite3_finalize(fstmt);
+            if (!failed) return out;
+            out.clear();
+        }
+    }
 
     std::string sql = std::string("SELECT ") + kSelectColumns +
                       " FROM group_messages WHERE group_id = ? AND content LIKE ? ESCAPE '\\'";

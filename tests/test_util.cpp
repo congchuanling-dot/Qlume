@@ -1,7 +1,9 @@
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
+#include "qlume/core/media.hpp"
 #include "qlume/util/file_utils.hpp"
 #include "qlume/util/http_utils.hpp"
 #include "qlume/util/json_keys.hpp"
@@ -154,6 +156,87 @@ int main() {
         assert(std::string(search_keys::kRepository) == "repository");
         assert(std::string(config_keys::kReposcope) == "reposcope");
         assert(std::string(config_keys::kBiliscope) == "biliscope");
+    }
+
+    // ---- UTF-8 尾部截断 ----
+    {
+        assert(truncate_utf8_tail("hello", 10) == "hello");
+        assert(truncate_utf8_tail("hello", 0) == "hello");
+        assert(truncate_utf8_tail("hello", 3) == "llo");
+        // 中文每字 3 字节：从字节中间开始会被推到码点边界
+        const std::string zh = "你好世界";
+        const std::string tail = truncate_utf8_tail(zh, 7);   // 7 字节 -> 只能保留最后 2 个汉字
+        assert(tail == "世界");
+        assert(truncate_utf8_tail(zh, 6) == "世界");
+        assert(truncate_utf8_tail(zh, 1).empty());
+    }
+
+    // ---- 表情包库与本地图片 ----
+    {
+        const std::string base = "build/.test_util_media";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        std::filesystem::create_directories(base + "/stickers", ec);
+        std::filesystem::create_directories(base + "/images", ec);
+
+        // 非法 PNG 头以外的字节；魔数满足即可（测试不渲染图片）
+        const std::string png_bytes = std::string("\x89PNG\r\n\x1a\n", 8) + "payload";
+        {
+            std::ofstream(base + "/stickers/hi.png", std::ios::binary) << png_bytes;
+            std::ofstream(base + "/outside.png", std::ios::binary) << png_bytes;
+            std::ofstream(base + "/images/pic.png", std::ios::binary) << png_bytes;
+            std::ofstream(base + "/images/not_image.png", std::ios::binary) << "not an image";
+            std::ofstream(base + "/images/pic.txt", std::ios::binary) << png_bytes;
+            std::ofstream(base + "/stickers/manifest.json")
+                << R"({"stickers":[
+                    {"id":"hi","file":"hi.png","description":"打招呼"},
+                    {"id":"escape","file":"../outside.png","description":"越界"}
+                ]})";
+        }
+
+        StickerLibrary stickers(base + "/stickers", 1024 * 1024);
+        std::string err;
+        const auto uri = stickers.resolve_data_uri("hi", &err);
+        assert(uri.has_value());
+        assert(uri->rfind("base64://", 0) == 0);
+        assert(!stickers.resolve_data_uri("missing", &err).has_value());
+        assert(!stickers.resolve_data_uri("../bad", &err).has_value());
+        assert(!stickers.resolve_data_uri("escape", &err).has_value());
+        const std::string catalog = stickers.catalog_text();
+        assert(catalog.find("hi") != std::string::npos);
+        assert(catalog.find("打招呼") != std::string::npos);
+
+        const std::vector<std::string> roots = {base + "/images"};
+        assert(local_image_to_data_uri(base + "/images/pic.png", roots, 1024 * 1024, &err)
+                   .has_value());
+        // 越界目录、错误扩展名、伪造魔数都应拒绝
+        assert(!local_image_to_data_uri(base + "/outside.png", roots, 1024 * 1024, &err)
+                    .has_value());
+        assert(!local_image_to_data_uri(base + "/images/pic.txt", roots, 1024 * 1024, &err)
+                    .has_value());
+        assert(!local_image_to_data_uri(base + "/images/not_image.png", roots, 1024 * 1024, &err)
+                    .has_value());
+        // 大小上限
+        assert(!local_image_to_data_uri(base + "/images/pic.png", roots, 4, &err).has_value());
+
+        const std::vector<ReplySegment> segs = {
+            {ReplySegment::Kind::kText, "你好"},
+            {ReplySegment::Kind::kSticker, "hi"},
+            {ReplySegment::Kind::kImage, base + "/images/pic.png"},
+            {ReplySegment::Kind::kSticker, "missing"},
+            {ReplySegment::Kind::kAt, "12345"},
+        };
+        const auto resolved = resolve_reply_media(segs, stickers, roots, 1024 * 1024);
+        assert(resolved.size() == 5);
+        assert(resolved[0].kind == ReplySegment::Kind::kText);
+        assert(resolved[1].kind == ReplySegment::Kind::kImage &&
+               resolved[1].data.rfind("base64://", 0) == 0);
+        assert(resolved[2].kind == ReplySegment::Kind::kImage);
+        assert(resolved[3].kind == ReplySegment::Kind::kText &&
+               resolved[3].data.find("发送失败") != std::string::npos);
+        assert(resolved[4].kind == ReplySegment::Kind::kAt && resolved[4].data == "12345");
+
+        std::filesystem::remove_all(base, ec);
     }
 
     return 0;

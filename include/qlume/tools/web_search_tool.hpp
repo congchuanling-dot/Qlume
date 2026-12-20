@@ -26,6 +26,9 @@ public:
 
     std::optional<std::vector<SearchResult>> search(const std::string& query, int count) const;
 
+    // 把搜索结果格式化成给模型看的文本
+    static std::string format_results_for_prompt(const std::vector<SearchResult>& results);
+
     // 向工具注册表注册 web_search 工具（配置不可用时什么都不做）
     void register_tools(ToolRegistry& registry) const;
 

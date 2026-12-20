@@ -24,6 +24,18 @@ std::vector<std::int64_t> read_i64_array(const nlohmann::json& j, const char* ke
     return out;
 }
 
+std::vector<std::string> read_string_array(const nlohmann::json& j, const char* key) {
+    std::vector<std::string> out;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_array()) return out;
+    for (const auto& item : *it) {
+        if (item.is_string() && !item.get<std::string>().empty()) {
+            out.push_back(item.get<std::string>());
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 std::optional<AppConfig> load_config(const std::string& path) {
@@ -54,12 +66,26 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.debounce_ms = j.value(config_keys::kDebounceMs, 2000);
         cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 7000);
         cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
+        cfg.max_bubbles = j.value(config_keys::kMaxBubbles, 6);
+        cfg.bubble_soft_chars = j.value(config_keys::kBubbleSoftChars, 140);
         cfg.worker_threads = j.value(config_keys::kWorkerThreads, 2);
         cfg.heartbeat_timeout_ms = j.value(config_keys::kHeartbeatTimeoutMs, 45000);
         cfg.max_history = j.value(config_keys::kMaxHistory, 20);
         cfg.group_context_limit = j.value(config_keys::kGroupContextLimit, 15);
+        cfg.group_context_max_chars = j.value(config_keys::kGroupContextMaxChars, 3000);
         cfg.incomplete_wait_ms = j.value(config_keys::kIncompleteWaitMs, 2000);
         cfg.incomplete_max_wait_ms = j.value(config_keys::kIncompleteMaxWaitMs, 6000);
+        cfg.debounce_typing_extend_ms =
+            j.value(config_keys::kDebounceTypingExtendMs, 5500);
+        cfg.debounce_typing_max_ms = j.value(config_keys::kDebounceTypingMaxMs, 20000);
+        cfg.loop_guard_enabled = j.value(config_keys::kLoopGuardEnabled, true);
+        cfg.loop_guard_window_secs = j.value(config_keys::kLoopGuardWindowSecs, 300);
+        cfg.loop_guard_max_triggers = j.value(config_keys::kLoopGuardMaxTriggers, 20);
+        cfg.loop_guard_max_quote_only = j.value(config_keys::kLoopGuardMaxQuoteOnly, 6);
+        cfg.loop_guard_cooldown_secs = j.value(config_keys::kLoopGuardCooldownSecs, 60);
+        cfg.stickers_dir = j.value(config_keys::kStickersDir, std::string{"data/stickers"});
+        cfg.local_image_dirs = read_string_array(j, config_keys::kLocalImageDirs);
+        cfg.max_image_bytes = j.value(config_keys::kMaxImageBytes, 4 * 1024 * 1024);
         cfg.user_context_before_count = j.value(config_keys::kUserContextBeforeCount, 10);
         cfg.user_context_before_seconds = j.value(config_keys::kUserContextBeforeSeconds, 300);
         cfg.group_history_backfill_count =
@@ -115,6 +141,39 @@ std::optional<AppConfig> load_config(const std::string& path) {
             cfg.biliscope.timeout_ms = b.value(config_keys::kTimeoutMs, 20000);
             cfg.biliscope.max_output_bytes =
                 b.value(config_keys::kMaxOutputBytes, 32768);
+        }
+        const auto groups_it = j.find(config_keys::kGroups);
+        if (groups_it != j.end() && groups_it->is_object()) {
+            for (auto it = groups_it->begin(); it != groups_it->end(); ++it) {
+                std::int64_t gid = 0;
+                try {
+                    gid = std::stoll(it.key());
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (gid <= 0 || !it.value().is_object()) continue;
+                const auto& g = it.value();
+                GroupConfig gc;
+                gc.context_enabled = g.value(config_keys::kContextEnabled, true);
+                gc.context_limit = g.value(config_keys::kContextLimit, 0);
+                gc.context_max_chars = g.value(config_keys::kContextMaxChars, 0);
+                gc.persona_path = g.value(config_keys::kPersonaPath, std::string{});
+                cfg.groups[gid] = std::move(gc);
+            }
+        }
+        const auto ex_it = j.find(config_keys::kExtract);
+        if (ex_it != j.end() && ex_it->is_object()) {
+            const auto& e = *ex_it;
+            cfg.extract.enabled = e.value(config_keys::kEnabled, true);
+            cfg.extract.python_bin =
+                e.value(config_keys::kPythonBin, std::string{"python"});
+            cfg.extract.script_path =
+                e.value(config_keys::kScriptPath, std::string{"scripts/extract_tool.py"});
+            cfg.extract.timeout_ms = e.value(config_keys::kTimeoutMs, 30000);
+            cfg.extract.max_doc_chars = e.value(config_keys::kMaxDocChars, 6000);
+            cfg.extract.max_frames = e.value(config_keys::kMaxFrames, 4);
+            cfg.extract.max_media_bytes =
+                e.value(config_keys::kMaxMediaBytes, 20 * 1024 * 1024);
         }
         cfg.db_path = j.value(config_keys::kDbPath, std::string{});
         cfg.persona_path =

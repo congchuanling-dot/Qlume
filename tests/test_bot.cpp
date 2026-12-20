@@ -9,6 +9,7 @@
 #include "qlume/config.hpp"
 #include "qlume/core/backfill.hpp"
 #include "qlume/core/bot.hpp"
+#include "qlume/core/loop_guard.hpp"
 #include "qlume/core/policy.hpp"
 #include "qlume/util/validation_utils.hpp"
 
@@ -401,6 +402,72 @@ int main() {
             std::lock_guard<std::mutex> lock(mu);
             assert(finished);
         }
+    }
+
+    // ---- 输入态防抖：打字延长、达到上限、停止输入收紧 ----
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const auto initial = t0 + std::chrono::milliseconds(2000);
+        const auto t_typing = t0 + std::chrono::milliseconds(500);
+        Clock::time_point out;
+
+        // 打字中：延长到 now + extend，但不超过 first_at + typing_max
+        assert(qlume::apply_typing_signal(t_typing, t0, initial, 1, 5500, 20000, false, out));
+        assert(out > initial);
+        assert(out <= t0 + std::chrono::milliseconds(20000));
+        const auto extended = out;
+
+        // 超过上限后不再延长
+        const auto t_late = t0 + std::chrono::milliseconds(19000);
+        assert(qlume::apply_typing_signal(t_late, t0, extended, 1, 5500, 20000, false, out));
+        assert(out == t0 + std::chrono::milliseconds(20000));
+        assert(!qlume::apply_typing_signal(t_late, t0, out, 1, 5500, 20000, false, out));
+
+        // 语音输入 event_type=3 同样延长
+        assert(qlume::apply_typing_signal(t_typing, t0, initial, 3, 5500, 20000, false, out));
+
+        // 停止输入：文本收紧到 now+1600，纯媒体保留 now+2500
+        Clock::time_point tightened;
+        assert(qlume::apply_typing_signal(t_typing, t0, extended, 0, 5500, 20000, false,
+                                          tightened));
+        assert(tightened == t_typing + std::chrono::milliseconds(1600));
+        Clock::time_point tightened_media;
+        assert(qlume::apply_typing_signal(t_typing, t0, extended, 2, 5500, 20000, true,
+                                          tightened_media));
+        assert(tightened_media == t_typing + std::chrono::milliseconds(2500));
+
+        // 未知 event_type 不处理
+        assert(!qlume::apply_typing_signal(t_typing, t0, initial, 9, 5500, 20000, false, out));
+    }
+
+    // ---- 防机器人互刷：纯引用连续超限进入冷却，显式 @ 可解除 ----
+    {
+        qlume::LoopGuard guard({300, 8, 3, 120});
+        std::string reason;
+        // 连续 3 次纯引用触发：前两次允许，第 3 次进入冷却
+        assert(guard.allow(1001, 2001, false, true, 1000, &reason));
+        assert(guard.allow(1001, 2001, false, true, 1010, &reason));
+        assert(!guard.allow(1001, 2001, false, true, 1020, &reason));
+        assert(!reason.empty());
+        // 冷却期内纯引用被拦截
+        assert(!guard.allow(1001, 2001, false, true, 1030, &reason));
+        // 显式 @ 解除冷却并允许
+        assert(guard.allow(1001, 2001, true, false, 1040, &reason));
+        assert(guard.allow(1001, 2001, true, false, 1050, &reason));
+
+        // 不同群/用户互不影响
+        assert(guard.allow(1002, 2001, false, true, 1000, &reason));
+        assert(guard.allow(1001, 2002, false, true, 1000, &reason));
+
+        // 高频触发超限：5 分钟内超过 max_triggers 后冷却
+        qlume::LoopGuard rate_guard({300, 3, 10, 60});
+        assert(rate_guard.allow(2001, 3001, true, false, 1000));
+        assert(rate_guard.allow(2001, 3001, true, false, 1001));
+        assert(rate_guard.allow(2001, 3001, true, false, 1002));
+        assert(!rate_guard.allow(2001, 3001, true, false, 1003));
+        // 冷却结束且窗口滚出旧记录后可以恢复
+        assert(rate_guard.allow(2001, 3001, true, false, 1400));
     }
 
     return 0;

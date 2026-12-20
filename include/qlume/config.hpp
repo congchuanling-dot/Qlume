@@ -59,6 +59,25 @@ struct BiliscopeConfig {
     int max_output_bytes = 32768;
 };
 
+// 单群覆盖配置（未配置项回退全局值）
+struct GroupConfig {
+    bool context_enabled = true;
+    int context_limit = 0;        // 0 表示使用全局 group_context_limit
+    int context_max_chars = 0;    // 0 表示使用全局 group_context_max_chars
+    std::string persona_path;     // 空表示使用全局 persona_path
+};
+
+// 外部媒体/文档抽取脚本配置（frames / doc 子命令）
+struct ExtractToolConfig {
+    bool enabled = true;
+    std::string python_bin = "python";
+    std::string script_path = "scripts/extract_tool.py";
+    int timeout_ms = 30000;
+    int max_doc_chars = 6000;
+    int max_frames = 4;
+    int max_media_bytes = 20 * 1024 * 1024;
+};
+
 // 全部成员默认构造即“空”，加载失败时用 std::optional 表达“无配置”
 struct AppConfig {
     OnebotConfig onebot;
@@ -66,13 +85,19 @@ struct AppConfig {
     int debounce_ms = 2000;
     int debounce_max_ms = 7000;
     int split_chars = 1800;
+    int max_bubbles = 6;              // 单次回复最多拆成几个气泡
+    int bubble_soft_chars = 140;      // 未写 [[split]] 时，超过该字数自动拆成多个气泡
     int worker_threads = 2;
     int heartbeat_timeout_ms = 45000;
     int max_history = 20;
     int group_context_limit = 50;   // 群聊 @ 时注入的最近消息条数
+    int group_context_max_chars = 3000;   // 群聊最近消息上下文的最大字符数
     // 自适应等待：判定“没说完”后的静默续接时长，以及累计等待上限
     int incomplete_wait_ms = 2000;
     int incomplete_max_wait_ms = 6000;
+    // 输入态感知：打字中延长防抖，但不超过累计上限
+    int debounce_typing_extend_ms = 5500;
+    int debounce_typing_max_ms = 20000;
     // 提问者在 @ 之前的发言上下文条数与时间窗（秒）
     int user_context_before_count = 10;
     int user_context_before_seconds = 300;
@@ -82,7 +107,19 @@ struct AppConfig {
     int bubble_interval_ms = 400;       // 连续气泡之间的停顿（毫秒）
     int shutdown_wait_ms = 30000;       // 退出时等待在途任务的时限（毫秒）
     int agent_max_tool_rounds = 4;      // Agent 工具调用最大轮数
-    // 权限与白名单：owner/full_access 可用全部工具；guest 只能做本群只读查询
+    // 防机器人互刷
+    bool loop_guard_enabled = true;
+    int loop_guard_window_secs = 300;
+    int loop_guard_max_triggers = 20;
+    int loop_guard_max_quote_only = 6;
+    int loop_guard_cooldown_secs = 60;
+    // 表情包与本地图片
+    std::string stickers_dir = "data/stickers";   // manifest.json + 图片
+    std::vector<std::string> local_image_dirs;    // 允许发送的本地图片目录（空则用 data_dir/images）
+    int max_image_bytes = 4 * 1024 * 1024;
+    // 按群覆盖：group_id -> GroupConfig
+    std::map<std::int64_t, GroupConfig> groups;
+    // 权限与白名单：owner/full_access 区分保留给后续敏感功能；当前内置工具对 guest 也开放
     std::vector<std::int64_t> owner_qq;
     std::vector<std::int64_t> full_access_qq;
     std::vector<std::int64_t> allowed_groups;   // 非空时只处理这些群
@@ -92,6 +129,7 @@ struct AppConfig {
     FetchUrlConfig fetch_url;           // 安全网页抓取工具
     ReposcopeConfig reposcope;          // Git 仓库只读查询工具
     BiliscopeConfig biliscope;          // B 站 CLI 包装工具
+    ExtractToolConfig extract;          // 媒体抽帧/文档解析
     std::string db_path;            // 群消息 SQLite 路径；空则使用 data_dir/qlume.db
     std::string persona_path = "config/persona.md";
     std::string data_dir = "data";

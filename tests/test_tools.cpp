@@ -18,6 +18,7 @@
 
 #include "qlume/config.hpp"
 #include "qlume/core/agent.hpp"
+#include "qlume/core/extractor.hpp"
 #include "qlume/core/group_store.hpp"
 #include "qlume/tools/biliscope_tool.hpp"
 #include "qlume/tools/builtin_tools.hpp"
@@ -281,6 +282,17 @@ void test_web_search_offline() {
 
     cfg.provider = "unknown";
     assert(!WebSearchClient(cfg, "").available());
+
+    // 搜索结果格式化（预检索注入上下文用）
+    const std::vector<SearchResult> sample = {
+        {"标题A", "http://example.com/a", "摘要A"},
+        {"标题B", "", "摘要B"},
+    };
+    const auto formatted = WebSearchClient::format_results_for_prompt(sample);
+    assert(contains(formatted, "[1] 标题A"));
+    assert(contains(formatted, "URL: http://example.com/a"));
+    assert(contains(formatted, "[2] 标题B"));
+    assert(contains(WebSearchClient::format_results_for_prompt({}), "没有搜索到"));
 }
 
 void test_group_history_offline() {
@@ -370,7 +382,38 @@ void test_config_loading_new_fields() {
             "allowed_users": [3003],
             "ignored_users": [9999],
             "bubble_interval_ms": 350,
-            "shutdown_wait_ms": 15000
+            "shutdown_wait_ms": 15000,
+            "max_bubbles": 4,
+            "bubble_soft_chars": 120,
+            "group_context_max_chars": 1234,
+            "debounce_typing_extend_ms": 3333,
+            "debounce_typing_max_ms": 9999,
+            "loop_guard_enabled": false,
+            "loop_guard_window_secs": 111,
+            "loop_guard_max_triggers": 5,
+            "loop_guard_max_quote_only": 2,
+            "loop_guard_cooldown_secs": 77,
+            "stickers_dir": "custom/stickers",
+            "local_image_dirs": ["custom/images", "another"],
+            "max_image_bytes": 123456,
+            "groups": {
+                "12345": {
+                    "context_enabled": false,
+                    "context_limit": 12,
+                    "context_max_chars": 900,
+                    "persona_path": "config/g.md"
+                },
+                "bad": {}
+            },
+            "extract": {
+                "enabled": false,
+                "python_bin": "py",
+                "script_path": "s.py",
+                "timeout_ms": 4567,
+                "max_doc_chars": 789,
+                "max_frames": 2,
+                "max_media_bytes": 1000
+            }
         })";
     }
     {
@@ -385,6 +428,33 @@ void test_config_loading_new_fields() {
         assert(cfg->ignored_users.size() == 1 && cfg->ignored_users[0] == 9999);
         assert(cfg->bubble_interval_ms == 350);
         assert(cfg->shutdown_wait_ms == 15000);
+        assert(cfg->max_bubbles == 4);
+        assert(cfg->bubble_soft_chars == 120);
+        assert(cfg->group_context_max_chars == 1234);
+        assert(cfg->debounce_typing_extend_ms == 3333);
+        assert(cfg->debounce_typing_max_ms == 9999);
+        assert(!cfg->loop_guard_enabled);
+        assert(cfg->loop_guard_window_secs == 111);
+        assert(cfg->loop_guard_max_triggers == 5);
+        assert(cfg->loop_guard_max_quote_only == 2);
+        assert(cfg->loop_guard_cooldown_secs == 77);
+        assert(cfg->stickers_dir == "custom/stickers");
+        assert(cfg->local_image_dirs.size() == 2 && cfg->local_image_dirs[0] == "custom/images");
+        assert(cfg->max_image_bytes == 123456);
+        const auto git = cfg->groups.find(12345);
+        assert(git != cfg->groups.end());
+        assert(!git->second.context_enabled);
+        assert(git->second.context_limit == 12);
+        assert(git->second.context_max_chars == 900);
+        assert(git->second.persona_path == "config/g.md");
+        assert(cfg->groups.size() == 1);   // 非数字群号忽略
+        assert(!cfg->extract.enabled);
+        assert(cfg->extract.python_bin == "py");
+        assert(cfg->extract.script_path == "s.py");
+        assert(cfg->extract.timeout_ms == 4567);
+        assert(cfg->extract.max_doc_chars == 789);
+        assert(cfg->extract.max_frames == 2);
+        assert(cfg->extract.max_media_bytes == 1000);
     }
     // 缺省配置：新字段全部有安全默认值，旧配置文件可直接兼容
     {
@@ -398,9 +468,73 @@ void test_config_loading_new_fields() {
         assert(cfg->ai.max_retries == 2);
         assert(cfg->bubble_interval_ms == 400);
         assert(cfg->shutdown_wait_ms == 30000);
+        assert(cfg->max_bubbles == 6);
+        assert(cfg->bubble_soft_chars == 140);
+        assert(cfg->group_context_max_chars == 3000);
+        assert(cfg->debounce_typing_extend_ms == 5500);
+        assert(cfg->debounce_typing_max_ms == 20000);
+        assert(cfg->loop_guard_enabled);
+        assert(cfg->stickers_dir == "data/stickers");
+        assert(cfg->local_image_dirs.empty());
+        assert(cfg->max_image_bytes == 4 * 1024 * 1024);
+        assert(cfg->groups.empty());
+        assert(cfg->extract.enabled);
+        assert(cfg->extract.python_bin == "python");
+        assert(cfg->extract.script_path == "scripts/extract_tool.py");
+        assert(cfg->extract.max_frames == 4);
         assert(cfg->owner_qq.empty() && cfg->full_access_qq.empty());
         assert(cfg->allowed_groups.empty() && cfg->allowed_users.empty());
         assert(cfg->ignored_users.empty());
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
+void test_extractor_script() {
+    std::cout << "\n########## 媒体抽帧 / 文档解析脚本 ##########\n";
+    const std::string base = "build/.test_tools_extract";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+
+    ExtractToolConfig cfg;
+    cfg.script_path = "scripts/extract_tool.py";
+
+    // 纯文本文档抽取
+    {
+        std::ofstream(base + "/sample.txt") << "你好，这是测试文档内容。\n第二行。";
+        const auto doc = extract_document_text(base + "/sample.txt", cfg);
+        if (!doc.ok && doc.error.find("无法启动 python") != std::string::npos) {
+            std::cout << "[skip] 未找到 python，跳过脚本测试\n";
+            std::filesystem::remove_all(base, ec);
+            return;
+        }
+        show("doc sample.txt", doc.text + "\n");
+        assert(doc.ok);
+        assert(contains(doc.text, "测试文档内容"));
+        const auto bad = extract_document_text(base + "/no_such_file.pdf", cfg);
+        assert(!bad.ok);
+    }
+
+    // 1x1 GIF 抽帧（Pillow）
+    {
+        static const char kGif[] =
+            "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+            "\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00"
+            "\x02\x02\x44\x01\x00\x3b";
+        {
+            std::ofstream out(base + "/test.gif", std::ios::binary);
+            out.write(kGif, sizeof(kGif) - 1);
+        }
+        const auto frames = extract_media_frames(base + "/test.gif", base + "/frames", cfg);
+        show("frames test.gif", std::to_string(frames.frames.size()) + " frames\n");
+        assert(frames.ok);
+        assert(!frames.frames.empty());
+        assert(contains(frames.frames[0], "frame_0"));
+        assert(std::filesystem::is_regular_file(frames.frames[0], ec));
+
+        // 不存在的输入应返回失败
+        const auto missing = extract_media_frames(base + "/missing.gif", base + "/frames2", cfg);
+        assert(!missing.ok);
     }
     std::filesystem::remove_all(base, ec);
 }
@@ -619,13 +753,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--live") live = true;
     }
-
     test_fetch_url_offline();
     test_reposcope_offline();
     test_biliscope_offline();
     test_web_search_offline();
     test_group_history_offline();
     test_config_loading_new_fields();
+    test_extractor_script();
     test_builtin_registration();
 
     if (live) {

@@ -656,9 +656,11 @@ std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const
                                                      const std::string& group_context) {
     std::vector<ChatMessage> messages;
     messages.push_back({Role::kSystem, persona});
+    messages.push_back(
+        {Role::kSystem, "当前时间：" + format_local_time(now_epoch_seconds()) + "（本地时间）"});
 
     if (!group_context.empty()) {
-        messages.push_back({Role::kSystem, "群聊信息：\n" + group_context});
+        messages.push_back({Role::kSystem, "上下文信息：\n" + group_context});
     }
 
     const auto facts = retrieve(user_id, text, 5, scope_of_session(key, user_id));
