@@ -279,6 +279,13 @@ void BotEngine::scheduler_loop() {
 
             MergedMessage task;
             task.key = it->first;
+            auto earliest = due.front().started_at;
+            for (const auto& e : due) {
+                if (e.started_at < earliest) earliest = e.started_at;
+            }
+            task.debounce_wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - earliest)
+                                        .count();
             for (const auto& e : due) {
                 task.triggers.push_back(e.info);
                 if (!task.text.empty() && !e.info.text.empty()) task.text += "\n";

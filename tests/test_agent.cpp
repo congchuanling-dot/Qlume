@@ -216,5 +216,31 @@ int main() {
         assert(visible == 1);
     }
 
+    // ---- 预检索后本轮过滤 web_search，防止模型重复搜索 ----
+    {
+        ToolRegistry reg;
+        ToolSpec search_spec;
+        search_spec.name = "web_search";
+        search_spec.description = "搜索";
+        search_spec.allow_guest = true;
+        reg.register_tool(search_spec, [](const nlohmann::json&, const ToolContext&) {
+            return "searched";
+        });
+        ToolSpec other;
+        other.name = "fetch_url";
+        other.allow_guest = true;
+        reg.register_tool(other, [](const nlohmann::json&, const ToolContext&) { return "ok"; });
+
+        ToolContext normal;
+        assert(reg.specs_for(normal).size() == 2);
+        ToolContext prefetched;
+        prefetched.web_search_prefetched = true;
+        const auto specs = reg.specs_for(prefetched);
+        assert(specs.size() == 1 && specs[0].name == "fetch_url");
+        const auto denied = reg.execute("web_search", "{}", prefetched);
+        assert(denied.find("无需重复搜索") != std::string::npos);
+        assert(reg.execute("fetch_url", "{}", prefetched) == "ok");
+    }
+
     return 0;
 }

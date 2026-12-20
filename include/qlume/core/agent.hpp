@@ -18,6 +18,7 @@ struct ToolContext {
     std::int64_t group_id = 0;   // 群聊时为群号；私聊为 0
     std::int64_t user_id = 0;    // 当前提问者 QQ
     SenderRole role = SenderRole::kOwner;   // 默认 owner 兼容单测/未指定身份
+    bool web_search_prefetched = false;     // 本轮已预检索，禁用重复 web_search
 };
 
 // 工具注册表：统一管理 ToolSpec 与执行函数，供 Agent 循环调用

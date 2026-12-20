@@ -466,7 +466,12 @@ void test_config_loading_new_fields() {
         assert(cfg.has_value());
         assert(cfg->ai.timeout_ms == 60000);
         assert(cfg->ai.max_retries == 2);
-        assert(cfg->bubble_interval_ms == 400);
+        assert(cfg->bubble_interval_ms == 180);
+        assert(cfg->debounce_ms == 1000);
+        assert(cfg->debounce_max_ms == 4000);
+        assert(cfg->incomplete_wait_ms == 1000);
+        assert(cfg->incomplete_max_wait_ms == 4000);
+        assert(cfg->web_search.timeout_ms == 6000);
         assert(cfg->shutdown_wait_ms == 30000);
         assert(cfg->max_bubbles == 6);
         assert(cfg->bubble_soft_chars == 140);

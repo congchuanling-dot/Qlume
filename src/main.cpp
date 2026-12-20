@@ -2,12 +2,15 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -62,6 +65,78 @@ bool looks_like_search_query(const std::string& text) {
     }
     return false;
 }
+
+// 判断是否需要进入工具调用循环（仓库/B站/群历史/链接等）；普通闲聊走流式直答
+bool looks_like_tool_query(const std::string& text) {
+    static const char* kWords[] = {
+        "http://", "https://", "仓库", "代码", "reposcope", "bilibili", "B站",
+        "群历史", "历史消息", "搜一下", "搜索", "查一下", "帮我查", "查查",
+        "网页", "链接", "文档", "PDF", "pdf", "文件", "转发", "表情包", "表情",
+        "图片", "附件", "README", "项目", "代码库",
+    };
+    for (const char* w : kWords) {
+        if (text.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool needs_specific_tools(const std::string& text) {
+    static const char* kWords[] = {
+        "http://", "https://", "仓库", "代码", "reposcope", "bilibili", "B站",
+        "群历史", "历史消息", "网页", "链接", "文档", "PDF", "pdf", "文件",
+        "转发", "表情包", "表情", "图片", "附件", "README", "项目", "代码库",
+    };
+    for (const char* w : kWords) {
+        if (text.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::size_t utf8_char_count_main(const std::string& text) {
+    std::size_t n = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+// 返回不超过 max_chars 个字符的前缀字节数（不切断 UTF-8 码点）
+std::size_t utf8_prefix_bytes(const std::string& text, std::size_t max_chars) {
+    std::size_t i = 0;
+    std::size_t count = 0;
+    while (i < text.size() && count < max_chars) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::size_t len = 1;
+        if ((lead & 0xE0) == 0xC0) len = 2;
+        else if ((lead & 0xF0) == 0xE0) len = 3;
+        else if ((lead & 0xF8) == 0xF0) len = 4;
+        if (i + len > text.size()) len = 1;
+        i += len;
+        ++count;
+    }
+    return i;
+}
+
+// 找最后一个完整句子的结束位置（返回该位置之后的字节下标；没有则 npos）
+std::size_t last_sentence_end(const std::string& text) {
+    static const char* kEnds[] = {"。", "！", "？", "!", "?", "；", ";", "…", "\n"};
+    std::size_t best = std::string::npos;
+    for (const char* e : kEnds) {
+        const std::size_t elen = std::char_traits<char>::length(e);
+        const std::size_t pos = text.rfind(e);
+        if (pos != std::string::npos) {
+            const std::size_t end = pos + elen;
+            if (best == std::string::npos || end > best) best = end;
+        }
+    }
+    return best;
+}
+
+struct MemoryJob {
+    qlume::SessionKey key;
+    std::int64_t user_id = 0;
+    std::vector<std::pair<qlume::Role, std::string>> evictions;
+};
 
 // 组装群聊上下文：
 // 1) 最近群消息（带时间、QQ、昵称/群名片、群身份）
@@ -224,46 +299,102 @@ int main(int argc, char* argv[]) {
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
     std::atomic<int> media_seq{0};
 
-    // 每个群首次触发时回填一次历史消息；失败后可重试，成功后才永久标记完成
+    // 异步记忆巩固线程：先发回复，再在后台做摘要 + 长期记忆抽取
+    qlume::AiClient memory_ai(cfg->ai.api_base, key_env, cfg->ai.model, cfg->ai.timeout_ms,
+                              cfg->ai.max_retries);
+    std::mutex mem_mutex;
+    std::condition_variable mem_cv;
+    std::deque<MemoryJob> mem_queue;
+    bool mem_stop = false;
+    std::thread memory_thread([&] {
+        while (true) {
+            MemoryJob job;
+            {
+                std::unique_lock<std::mutex> lock(mem_mutex);
+                mem_cv.wait(lock, [&] { return mem_stop || !mem_queue.empty(); });
+                if (mem_stop) break;
+                job = std::move(mem_queue.front());
+                mem_queue.pop_front();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            memory.consolidate_evictions(memory_ai, job.key, job.user_id, job.evictions);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            std::cerr << "[latency] memory_bg=" << ms << "ms\n";
+        }
+    });
+
+    // 每个群首次触发时异步回填一次历史消息；失败后可重试，成功后才永久标记完成
     qlume::GroupBackfillTracker backfill_tracker;
-    auto ensure_group_backfilled = [&](std::int64_t group_id) {
-        if (cfg->group_history_backfill_count <= 0) return;
-        if (!backfill_tracker.try_begin(group_id)) return;
-
+    std::mutex backfill_mutex;
+    std::condition_variable backfill_cv;
+    std::deque<std::int64_t> backfill_queue;
+    bool backfill_stop = false;
+    auto run_group_backfill = [&](std::int64_t group_id) {
         bool any_request_ok = false;
-        int fetched = 0;
-        std::int64_t anchor = 0;
-        while (fetched < cfg->group_history_backfill_count) {
-            const int remain = cfg->group_history_backfill_count - fetched;
-            const int page = remain > 50 ? 50 : remain;
-            // 带锚点翻页时响应包含锚点本身，因此多请求 1 条来换取 page 条更旧消息
-            const int request_count = (anchor == 0) ? page : (page + 1);
-            bool request_ok = false;
-            const auto batch =
-                client.fetch_group_messages(group_id, request_count, anchor, true, &request_ok);
-            if (!request_ok) break;   // 网络/接口失败：不标记完成，下次触发重试
-            any_request_ok = true;
-            if (batch.empty()) break;
+        try {
+            int fetched = 0;
+            std::int64_t anchor = 0;
+            while (fetched < cfg->group_history_backfill_count) {
+                const int remain = cfg->group_history_backfill_count - fetched;
+                const int page = remain > 50 ? 50 : remain;
+                const int request_count = (anchor == 0) ? page : (page + 1);
+                bool request_ok = false;
+                const auto batch =
+                    client.fetch_group_messages(group_id, request_count, anchor, true, &request_ok);
+                if (!request_ok) break;
+                any_request_ok = true;
+                if (batch.empty()) break;
 
-            int inserted = 0;
-            const qlume::GroupMessage* oldest = nullptr;
-            for (const auto& m : batch) {
-                if (store.append(m)) ++inserted;
-                if (oldest == nullptr || m.time < oldest->time ||
-                    (m.time == oldest->time && m.message_seq < oldest->message_seq)) {
-                    oldest = &m;
+                int inserted = 0;
+                const qlume::GroupMessage* oldest = nullptr;
+                for (const auto& m : batch) {
+                    if (store.append(m)) ++inserted;
+                    if (oldest == nullptr || m.time < oldest->time ||
+                        (m.time == oldest->time && m.message_seq < oldest->message_seq)) {
+                        oldest = &m;
+                    }
                 }
+                fetched += inserted;
+                if (inserted == 0 || static_cast<int>(batch.size()) < request_count ||
+                    oldest == nullptr) {
+                    break;
+                }
+                if (oldest->message_id == anchor) break;
+                anchor = oldest->message_id;
             }
-            fetched += inserted;
-            // 返回不足请求数说明已到最早记录；锚点无进展则停止，避免死循环
-            if (inserted == 0 || static_cast<int>(batch.size()) < request_count ||
-                oldest == nullptr) {
-                break;
-            }
-            if (oldest->message_id == anchor) break;
-            anchor = oldest->message_id;
+        } catch (...) {
+            any_request_ok = false;
         }
         backfill_tracker.finish(group_id, any_request_ok);
+    };
+    std::thread backfill_thread([&] {
+        while (true) {
+            std::int64_t group_id = 0;
+            {
+                std::unique_lock<std::mutex> lock(backfill_mutex);
+                backfill_cv.wait(lock, [&] { return backfill_stop || !backfill_queue.empty(); });
+                if (backfill_stop) break;
+                group_id = backfill_queue.front();
+                backfill_queue.pop_front();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            run_group_backfill(group_id);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            std::cerr << "[latency] backfill_bg=" << ms << "ms group=" << group_id << "\n";
+        }
+    });
+    auto schedule_group_backfill = [&](std::int64_t group_id) {
+        if (cfg->group_history_backfill_count <= 0) return;
+        if (!backfill_tracker.try_begin(group_id)) return;
+        {
+            std::lock_guard<std::mutex> lock(backfill_mutex);
+            backfill_queue.push_back(group_id);
+        }
+        backfill_cv.notify_one();
     };
 
     bot.set_merge_callback([&](const qlume::MergedMessage& msg) {
@@ -279,8 +410,33 @@ int main(int argc, char* argv[]) {
             return;
         }
 
-        // 群历史回填（首次触发该群时执行；在 Worker 线程内做网络调用）
-        if (is_group) ensure_group_backfilled(msg.key.peer_id);
+        using Clock = std::chrono::steady_clock;
+        const auto t_start = Clock::now();
+        auto t_mark = t_start;
+        auto lap_ms = [&]() -> long long {
+            const auto now = Clock::now();
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - t_mark).count();
+            t_mark = now;
+            return ms;
+        };
+        long long prep_ms = 0;
+        long long search_ms = 0;
+        long long model_ms = 0;
+        long long memory_ms = 0;
+        long long send_accum_ms = 0;
+        auto log_latency = [&]() {
+            const long long total_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t_start)
+                    .count();
+            std::cerr << "[latency] debounce=" << msg.debounce_wait_ms << "ms prep=" << prep_ms
+                      << "ms search=" << search_ms << "ms model=" << model_ms
+                      << "ms memory=" << memory_ms << "ms send=" << send_accum_ms
+                      << "ms total=" << total_ms << "ms\n";
+        };
+
+        // 群历史回填放后台线程，先回复用户
+        if (is_group) schedule_group_backfill(msg.key.peer_id);
 
         // 图片多模态：消息直接携带的 + 引用（回复）消息里的，统一下载转 base64 data URL
         std::vector<std::string> data_urls;
@@ -405,21 +561,150 @@ int main(int argc, char* argv[]) {
             }
         }
         const std::string prompt_text = quoted_prefix + msg.text;
+        prep_ms = lap_ms();
+        bool search_prefetched = false;
         if (auto_search && !prompt_text.empty() && looks_like_search_query(prompt_text)) {
             if (auto results = auto_search->search(prompt_text, cfg->web_search.max_results)) {
                 if (!results->empty()) {
                     gctx += "【实时联网搜索结果（已为你检索，请直接据此回答，不要重复调用 web_search）】\n";
                     gctx += qlume::WebSearchClient::format_results_for_prompt(*results);
                     gctx += "\n";
+                    search_prefetched = true;
                 }
             }
         }
+        search_ms = lap_ms();
         const auto messages = memory.build_prompt(user_id, msg.key, persona.get(persona_path),
                                                   prompt_text, data_urls, gctx);
-        // 有工具时走通用 Agent 工具调用循环；失败则回退普通流式对话
+
+        // 发送辅助：单气泡 -> 分段发送 -> 整段发送
+        bool first_msg = true;
+        bool send_aborted = false;
+        bool sent_any = false;
+        const int max_bubbles = cfg->max_bubbles > 0 ? cfg->max_bubbles : 6;
+        auto send_segments = [&](std::vector<qlume::ReplySegment> parts) -> bool {
+            if (send_aborted) return false;
+            if (sent_any && cfg->bubble_interval_ms > 0) {
+                const auto ts = Clock::now();
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(cfg->bubble_interval_ms));
+                send_accum_ms +=
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ts)
+                        .count();
+            }
+            if (is_group && first_msg && msg.message_id != 0) {
+                parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
+                                             std::to_string(msg.message_id)});
+            }
+            first_msg = false;
+            const auto ts = Clock::now();
+            bool sent = false;
+            for (int attempt = 1; attempt <= 2 && !sent; ++attempt) {
+                sent = is_group ? client.send_group_msg(msg.key.peer_id, parts,
+                                                        cfg->send_timeout_ms)
+                                : client.send_private_msg(msg.key.peer_id, parts,
+                                                          cfg->send_timeout_ms);
+                if (!sent) {
+                    std::cerr << "[send] 分片发送失败，第 " << attempt << " 次尝试\n";
+                }
+            }
+            send_accum_ms +=
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ts).count();
+            if (!sent) {
+                std::cerr << "[send] 分片发送失败，停止后续分片以避免乱序\n";
+                send_aborted = true;
+                return false;
+            }
+            sent_any = true;
+            return true;
+        };
+        auto send_bubble = [&](const std::string& bubble) -> bool {
+            const std::string cleaned =
+                qlume::strip_markdown_light(qlume::strip_noreply_markers(bubble));
+            if (cleaned.empty()) return true;
+            const auto reply_msgs = qlume::build_reply(cleaned, cfg->split_chars);
+            for (const auto& segs : reply_msgs) {
+                auto parts = qlume::resolve_reply_media(
+                    segs, stickers, image_roots,
+                    static_cast<std::size_t>((std::max)(0, cfg->max_image_bytes)));
+                if (parts.empty()) continue;
+                if (!send_segments(std::move(parts))) return false;
+            }
+            return true;
+        };
+        auto send_text = [&](const std::string& reply_text) {
+            if (send_aborted) return;
+            for (const auto& bubble :
+                 qlume::split_chat_bubbles(reply_text, max_bubbles, cfg->bubble_soft_chars)) {
+                if (!send_bubble(bubble)) break;
+            }
+        };
+
         std::optional<std::string> reply;
         std::string ai_error;
-        if (!tools.empty()) {
+        bool used_streaming = false;
+        int stream_sent_bubbles = 0;
+        std::string stream_pending;
+        bool stream_suppress = false;
+
+        // 普通闲聊 / 已预检索：不走工具循环，直接流式回答；仓库/链接/文件等才进工具循环
+        const bool use_tool_loop =
+            !tools.empty() &&
+            (search_prefetched ? needs_specific_tools(prompt_text)
+                               : looks_like_tool_query(prompt_text));
+        t_mark = Clock::now();
+        if (!use_tool_loop) {
+            used_streaming = true;
+            auto on_delta = [&](const std::string& chunk) {
+                if (send_aborted || stream_suppress) return;
+                stream_pending += chunk;
+                if (stream_pending.find("[[noreply]]") != std::string::npos ||
+                    stream_pending.find("[[no_reply]]") != std::string::npos) {
+                    return;
+                }
+                while (!send_aborted && !stream_suppress &&
+                       stream_sent_bubbles < max_bubbles - 1) {
+                    static const std::string kSplitMarker = "[[split]]";
+                    const std::size_t sp = stream_pending.find(kSplitMarker);
+                    if (sp != std::string::npos) {
+                        std::string bubble = stream_pending.substr(0, sp);
+                        stream_pending.erase(0, sp + kSplitMarker.size());
+                        if (!qlume::trim_whitespace(bubble).empty() && send_bubble(bubble)) {
+                            ++stream_sent_bubbles;
+                        }
+                        continue;
+                    }
+                    if (qlume::count_occurrences(stream_pending, "```") % 2 == 1) break;
+                    const std::size_t total_chars = utf8_char_count_main(stream_pending);
+                    const std::size_t cut = last_sentence_end(stream_pending);
+                    if (cut != std::string::npos) {
+                        const std::string prefix = stream_pending.substr(0, cut);
+                        if (utf8_char_count_main(prefix) >= 20 ||
+                            (cfg->bubble_soft_chars > 0 &&
+                             total_chars >= static_cast<std::size_t>(cfg->bubble_soft_chars))) {
+                            stream_pending.erase(0, cut);
+                            if (!qlume::trim_whitespace(prefix).empty() && send_bubble(prefix)) {
+                                ++stream_sent_bubbles;
+                            }
+                            continue;
+                        }
+                    }
+                    if (cfg->bubble_soft_chars > 0 &&
+                        total_chars >= static_cast<std::size_t>(cfg->bubble_soft_chars)) {
+                        const std::size_t bytes = utf8_prefix_bytes(
+                            stream_pending, static_cast<std::size_t>(cfg->bubble_soft_chars));
+                        const std::string prefix = stream_pending.substr(0, bytes);
+                        stream_pending.erase(0, bytes);
+                        if (!qlume::trim_whitespace(prefix).empty() && send_bubble(prefix)) {
+                            ++stream_sent_bubbles;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            };
+            reply = ai.chat_stream(messages, on_delta, &ai_error);
+        } else {
             const qlume::CompletionFn complete =
                 [&ai, &ai_error](const std::vector<qlume::ChatMessage>& msgs,
                                  const std::vector<qlume::ToolSpec>& specs) {
@@ -428,7 +713,8 @@ int main(int argc, char* argv[]) {
                     if (!result) ai_error = err;
                     return result;
                 };
-            const qlume::ToolContext tool_ctx{is_group ? msg.key.peer_id : 0, user_id, role};
+            const qlume::ToolContext tool_ctx{is_group ? msg.key.peer_id : 0, user_id, role,
+                                              search_prefetched};
             reply = qlume::run_agent_loop(tools, messages, complete,
                                           cfg->agent_max_tool_rounds, tool_ctx);
             if (!reply) {
@@ -440,79 +726,66 @@ int main(int argc, char* argv[]) {
                     reply = ai.chat_stream(messages, {}, &ai_error);
                 }
             }
-        } else {
-            // 流式接收完整回复（底层 SSE，避免长回复整体等待超时）
-            reply = ai.chat_stream(messages, {}, &ai_error);
         }
-
-        // 发送回复：多气泡 [[split]] + 表情/分片 + 群聊引用回复 + 气泡间隔；
-        // 每片等待 SnowLuma echo 回执后再发下一片，保证顺序；失败重试一次后中止后续分片
-        auto send_text = [&](const std::string& reply_text) {
-            bool first_msg = true;
-            bool send_aborted = false;
-            bool sent_any = false;
-            const int max_bubbles = cfg->max_bubbles > 0 ? cfg->max_bubbles : 6;
-            for (const auto& bubble :
-                 qlume::split_chat_bubbles(reply_text, max_bubbles, cfg->bubble_soft_chars)) {
-                const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
-                for (const auto& segs : reply_msgs) {
-                    auto parts = qlume::resolve_reply_media(
-                        segs, stickers, image_roots,
-                        static_cast<std::size_t>((std::max)(0, cfg->max_image_bytes)));
-                    if (parts.empty()) continue;
-                    if (sent_any && cfg->bubble_interval_ms > 0) {
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(cfg->bubble_interval_ms));
-                    }
-                    if (is_group && first_msg && msg.message_id != 0) {
-                        parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
-                                                     std::to_string(msg.message_id)});
-                    }
-                    first_msg = false;
-                    bool sent = false;
-                    for (int attempt = 1; attempt <= 2 && !sent; ++attempt) {
-                        sent = is_group
-                                   ? client.send_group_msg(msg.key.peer_id, parts,
-                                                           cfg->send_timeout_ms)
-                                   : client.send_private_msg(msg.key.peer_id, parts,
-                                                             cfg->send_timeout_ms);
-                        if (!sent) {
-                            std::cerr << "[send] 分片发送失败，第 " << attempt << " 次尝试\n";
-                        }
-                    }
-                    if (!sent) {
-                        std::cerr << "[send] 分片发送失败，停止后续分片以避免乱序\n";
-                        send_aborted = true;
-                        break;
-                    }
-                    sent_any = true;
-                }
-                if (send_aborted) break;
-            }
-        };
+        model_ms = lap_ms();
 
         if (!reply || reply->empty()) {
             if (!ai_error.empty()) {
                 std::cerr << "[ai] 请求失败（" << qlume::format_local_time(
                                  qlume::now_epoch_seconds()) << "）：" << ai_error << "\n";
-                if (!ai.cancelled()) {
+                if (!ai.cancelled() && stream_sent_bubbles == 0) {
                     send_text("我这边暂时没连上，稍等一下再问。");
                 }
             }
+            log_latency();
             return;
         }
 
         // 静默：AI 请求不回（包含 [[noreply]] 即静默，并剥掉正文中的残留标记）
-        if (qlume::is_noreply(*reply)) return;
+        if (qlume::is_noreply(*reply)) {
+            log_latency();
+            return;
+        }
         const std::string reply_text =
             qlume::strip_markdown_light(qlume::strip_noreply_markers(*reply));
-        if (reply_text.empty()) return;
+        if (reply_text.empty()) {
+            log_latency();
+            return;
+        }
 
+        if (used_streaming) {
+            if (!send_aborted && !stream_suppress) {
+                const std::string pending_clean =
+                    qlume::strip_markdown_light(qlume::strip_noreply_markers(stream_pending));
+                if (!pending_clean.empty()) {
+                    const int remaining = (std::max)(1, max_bubbles - stream_sent_bubbles);
+                    for (const auto& bubble : qlume::split_chat_bubbles(
+                                                  pending_clean, remaining,
+                                                  cfg->bubble_soft_chars)) {
+                        if (!send_bubble(bubble)) break;
+                    }
+                }
+            }
+        } else {
+            send_text(reply_text);
+        }
+
+        const auto mem_start = Clock::now();
         const std::string mem_text = prompt_text.empty() ? "[图片]" : prompt_text;
-        memory.record_and_consolidate(ai, msg.key, user_id, mem_text, reply_text);
+        memory.record_turns(msg.key, mem_text, reply_text);
+        const auto evictions = memory.take_evictions(msg.key);
+        if (!evictions.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(mem_mutex);
+                mem_queue.push_back(MemoryJob{msg.key, user_id, evictions});
+            }
+            mem_cv.notify_one();
+        }
         memory.save();
-
-        send_text(reply_text);
+        memory_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - mem_start)
+                .count();
+        log_latency();
     });
 
     client.set_message_callback([&](const std::string& json_text) {
@@ -575,6 +848,21 @@ int main(int argc, char* argv[]) {
             std::_Exit(1);
         }
     }
+    // 停止后台记忆巩固与历史回填线程
+    {
+        std::lock_guard<std::mutex> lock(mem_mutex);
+        mem_stop = true;
+    }
+    mem_cv.notify_all();
+    memory_ai.cancel();
+    if (memory_thread.joinable()) memory_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(backfill_mutex);
+        backfill_stop = true;
+    }
+    backfill_cv.notify_all();
+    if (backfill_thread.joinable()) backfill_thread.join();
+
     client.stop();      // 触发 run() 返回（含自动重连循环退出）
     run_thread.join();
     memory.save();      // 落盘（SQLite 已增量写入，此处兼容收尾）

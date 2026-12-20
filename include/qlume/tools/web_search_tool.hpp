@@ -1,5 +1,8 @@
 #pragma once
 
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,8 +36,14 @@ public:
     void register_tools(ToolRegistry& registry) const;
 
 private:
+    struct CacheEntry {
+        std::vector<SearchResult> results;
+        std::chrono::steady_clock::time_point expires;
+    };
     WebSearchConfig config_;
     std::string api_key_;
+    mutable std::mutex cache_mutex_;
+    mutable std::map<std::string, CacheEntry> cache_;
 };
 
 }  // namespace qlume

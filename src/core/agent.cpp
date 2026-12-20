@@ -26,7 +26,9 @@ std::vector<ToolSpec> ToolRegistry::specs_for(const ToolContext& ctx) const {
     std::vector<ToolSpec> out;
     out.reserve(specs_.size());
     for (const auto& spec : specs_) {
-        if (tool_allowed_for_role(ctx.role, spec.allow_guest)) out.push_back(spec);
+        if (!tool_allowed_for_role(ctx.role, spec.allow_guest)) continue;
+        if (ctx.web_search_prefetched && spec.name == "web_search") continue;
+        out.push_back(spec);
     }
     return out;
 }
@@ -44,6 +46,9 @@ std::string ToolRegistry::execute(const std::string& name,
     if (entry == nullptr) return "工具不存在: " + name;
     if (!tool_allowed_for_role(ctx.role, entry->spec.allow_guest)) {
         return "权限不足：当前身份不能使用工具 " + name;
+    }
+    if (ctx.web_search_prefetched && name == "web_search") {
+        return "本轮已提供实时搜索结果，无需重复搜索，请直接依据已有结果回答。";
     }
 
     nlohmann::json args = nlohmann::json::object();

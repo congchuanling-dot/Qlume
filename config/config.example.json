@@ -17,8 +17,8 @@
   "allowed_groups": [],
   "allowed_users": [],
   "ignored_users": [],
-  "debounce_ms": 2000,
-  "debounce_max_ms": 7000,
+  "debounce_ms": 1000,
+  "debounce_max_ms": 4000,
   "split_chars": 1800,
   "max_bubbles": 6,
   "bubble_soft_chars": 140,
@@ -27,8 +27,8 @@
   "max_history": 20,
   "group_context_limit": 50,
   "group_context_max_chars": 3000,
-  "incomplete_wait_ms": 2000,
-  "incomplete_max_wait_ms": 6000,
+  "incomplete_wait_ms": 1000,
+  "incomplete_max_wait_ms": 4000,
   "debounce_typing_extend_ms": 5500,
   "debounce_typing_max_ms": 20000,
   "loop_guard_enabled": true,
@@ -53,7 +53,7 @@
   "user_context_before_seconds": 300,
   "group_history_backfill_count": 100,
   "send_timeout_ms": 10000,
-  "bubble_interval_ms": 400,
+  "bubble_interval_ms": 180,
   "shutdown_wait_ms": 30000,
   "agent_max_tool_rounds": 4,
   "web_search": {
@@ -62,7 +62,7 @@
     "api_base": "",
     "api_key_env": "TAVILY_API_KEY",
     "max_results": 5,
-    "timeout_ms": 10000
+    "timeout_ms": 6000
   },
   "fetch_url": {
     "timeout_ms": 20000,

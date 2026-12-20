@@ -70,6 +70,12 @@ public:
     // 记录本轮对话，并在滑窗溢出时用 LLM 做滚动总结 + 长期记忆巩固
     void record_and_consolidate(AiClient& ai, const SessionKey& key, std::int64_t user_id,
                                 const std::string& user_text, const std::string& reply);
+    // 仅同步记录本轮对话（不做 LLM），溢出条目由调用方稍后异步总结
+    void record_turns(const SessionKey& key, const std::string& user_text,
+                      const std::string& reply);
+    // 对已经取出的溢出对话做摘要 + 长期记忆巩固（可放到后台线程执行）
+    void consolidate_evictions(AiClient& ai, const SessionKey& key, std::int64_t user_id,
+                               const std::vector<std::pair<Role, std::string>>& evictions);
 
     // ---- 持久化（SQLite 为增量写入；save 保留用于兼容旧调用） ----
     void load();

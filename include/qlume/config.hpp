@@ -31,7 +31,7 @@ struct WebSearchConfig {
     std::string api_base;              // 空则使用 provider 默认地址
     std::string api_key_env = "TAVILY_API_KEY";
     int max_results = 5;
-    int timeout_ms = 10000;
+    int timeout_ms = 6000;
 };
 
 // fetch_url 安全网页抓取配置
@@ -82,8 +82,8 @@ struct ExtractToolConfig {
 struct AppConfig {
     OnebotConfig onebot;
     AiConfig ai;
-    int debounce_ms = 2000;
-    int debounce_max_ms = 7000;
+    int debounce_ms = 1000;
+    int debounce_max_ms = 4000;
     int split_chars = 1800;
     int max_bubbles = 6;              // 单次回复最多拆成几个气泡
     int bubble_soft_chars = 140;      // 未写 [[split]] 时，超过该字数自动拆成多个气泡
@@ -93,8 +93,8 @@ struct AppConfig {
     int group_context_limit = 50;   // 群聊 @ 时注入的最近消息条数
     int group_context_max_chars = 3000;   // 群聊最近消息上下文的最大字符数
     // 自适应等待：判定“没说完”后的静默续接时长，以及累计等待上限
-    int incomplete_wait_ms = 2000;
-    int incomplete_max_wait_ms = 6000;
+    int incomplete_wait_ms = 1000;
+    int incomplete_max_wait_ms = 4000;
     // 输入态感知：打字中延长防抖，但不超过累计上限
     int debounce_typing_extend_ms = 5500;
     int debounce_typing_max_ms = 20000;
@@ -104,7 +104,7 @@ struct AppConfig {
     // 群历史回填条数（0 表示不回填）
     int group_history_backfill_count = 100;
     int send_timeout_ms = 10000;        // 单条消息发送等待回执超时
-    int bubble_interval_ms = 400;       // 连续气泡之间的停顿（毫秒）
+    int bubble_interval_ms = 180;       // 连续气泡之间的停顿（毫秒）
     int shutdown_wait_ms = 30000;       // 退出时等待在途任务的时限（毫秒）
     int agent_max_tool_rounds = 4;      // Agent 工具调用最大轮数
     // 防机器人互刷

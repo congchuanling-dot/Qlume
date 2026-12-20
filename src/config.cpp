@@ -63,8 +63,8 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.allowed_groups = read_i64_array(j, config_keys::kAllowedGroups);
         cfg.allowed_users = read_i64_array(j, config_keys::kAllowedUsers);
         cfg.ignored_users = read_i64_array(j, config_keys::kIgnoredUsers);
-        cfg.debounce_ms = j.value(config_keys::kDebounceMs, 2000);
-        cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 7000);
+        cfg.debounce_ms = j.value(config_keys::kDebounceMs, 1000);
+        cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 4000);
         cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
         cfg.max_bubbles = j.value(config_keys::kMaxBubbles, 6);
         cfg.bubble_soft_chars = j.value(config_keys::kBubbleSoftChars, 140);
@@ -73,8 +73,8 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.max_history = j.value(config_keys::kMaxHistory, 20);
         cfg.group_context_limit = j.value(config_keys::kGroupContextLimit, 15);
         cfg.group_context_max_chars = j.value(config_keys::kGroupContextMaxChars, 3000);
-        cfg.incomplete_wait_ms = j.value(config_keys::kIncompleteWaitMs, 2000);
-        cfg.incomplete_max_wait_ms = j.value(config_keys::kIncompleteMaxWaitMs, 6000);
+        cfg.incomplete_wait_ms = j.value(config_keys::kIncompleteWaitMs, 1000);
+        cfg.incomplete_max_wait_ms = j.value(config_keys::kIncompleteMaxWaitMs, 4000);
         cfg.debounce_typing_extend_ms =
             j.value(config_keys::kDebounceTypingExtendMs, 5500);
         cfg.debounce_typing_max_ms = j.value(config_keys::kDebounceTypingMaxMs, 20000);
@@ -91,7 +91,7 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.group_history_backfill_count =
             j.value(config_keys::kGroupHistoryBackfillCount, 100);
         cfg.send_timeout_ms = j.value(config_keys::kSendTimeoutMs, 10000);
-        cfg.bubble_interval_ms = j.value(config_keys::kBubbleIntervalMs, 400);
+        cfg.bubble_interval_ms = j.value(config_keys::kBubbleIntervalMs, 180);
         cfg.shutdown_wait_ms = j.value(config_keys::kShutdownWaitMs, 30000);
         cfg.agent_max_tool_rounds = j.value(config_keys::kAgentMaxToolRounds, 4);
         const auto ws_it = j.find(config_keys::kWebSearch);
@@ -104,7 +104,7 @@ std::optional<AppConfig> load_config(const std::string& path) {
             cfg.web_search.api_key_env =
                 ws.value(config_keys::kApiKeyEnv, std::string{"TAVILY_API_KEY"});
             cfg.web_search.max_results = ws.value(config_keys::kMaxResults, 5);
-            cfg.web_search.timeout_ms = ws.value(config_keys::kTimeoutMs, 10000);
+            cfg.web_search.timeout_ms = ws.value(config_keys::kTimeoutMs, 6000);
         }
         const auto fetch_it = j.find(config_keys::kFetchUrl);
         if (fetch_it != j.end() && fetch_it->is_object()) {

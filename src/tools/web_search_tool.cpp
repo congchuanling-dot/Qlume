@@ -586,7 +586,21 @@ bool WebSearchClient::available() const {
 std::optional<std::vector<SearchResult>> WebSearchClient::search(const std::string& query,
                                                                  int count) const {
     if (!available()) return std::nullopt;
-    return execute_search(config_, api_key_, query, count);
+    const std::string key =
+        config_.provider + "|" + std::to_string(count) + "|" + trim_whitespace(query);
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        const auto it = cache_.find(key);
+        if (it != cache_.end() && it->second.expires > now) return it->second.results;
+    }
+    auto result = execute_search(config_, api_key_, query, count);
+    if (result && !result->empty()) {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        if (cache_.size() > 200) cache_.clear();
+        cache_[key] = CacheEntry{*result, now + std::chrono::seconds(300)};
+    }
+    return result;
 }
 
 std::string WebSearchClient::format_results_for_prompt(

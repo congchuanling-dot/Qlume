@@ -85,6 +85,14 @@ int main() {
         m.add_turn(group_a, Role::kUser, "A群消息");
         assert(m.window(group_a).size() == 1);
         assert(m.window(group_b).empty());
+
+        // 异步通道用的拆分接口：record_turns 只写滑窗，consolidate_evictions 空输入不发请求
+        m.record_turns(group_b, "问题", "回答");
+        assert(m.window(group_b).size() == 2);
+        const auto ev_b = m.take_evictions(group_b);
+        assert(ev_b.empty());
+        AiClient dummy_ai("not a url", "key", "model", 1000, 0);
+        m.consolidate_evictions(dummy_ai, group_b, 100, ev_b);   // 空列表不应访问网络
     }
 
     // 重新打开同一 SQLite：会话、摘要、长期记忆都应持久化

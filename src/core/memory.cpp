@@ -685,15 +685,16 @@ std::vector<ChatMessage> MemoryManager::build_prompt(std::int64_t user_id, const
     return messages;
 }
 
-void MemoryManager::record_and_consolidate(AiClient& ai, const SessionKey& key,
-                                           std::int64_t user_id, const std::string& user_text,
-                                           const std::string& reply) {
+void MemoryManager::record_turns(const SessionKey& key, const std::string& user_text,
+                                 const std::string& reply) {
     add_turn(key, Role::kUser, user_text);
     add_turn(key, Role::kAssistant, reply);
+}
 
-    auto evictions = take_evictions(key);
+void MemoryManager::consolidate_evictions(
+    AiClient& ai, const SessionKey& key, std::int64_t user_id,
+    const std::vector<std::pair<Role, std::string>>& evictions) {
     if (evictions.empty()) return;
-
     std::string turns_text;
     for (const auto& [role, content] : evictions) {
         turns_text += (role == Role::kUser ? "用户: " : "助手: ") + content + "\n";
@@ -708,6 +709,14 @@ void MemoryManager::record_and_consolidate(AiClient& ai, const SessionKey& key,
     for (const auto& f : result->add) add_fact(user_id, f, scope);
     for (const auto& [id, content] : result->update) update_fact(user_id, id, content, scope);
     for (const auto id : result->remove) delete_fact(user_id, id, scope);
+}
+
+void MemoryManager::record_and_consolidate(AiClient& ai, const SessionKey& key,
+                                           std::int64_t user_id, const std::string& user_text,
+                                           const std::string& reply) {
+    record_turns(key, user_text, reply);
+    const auto evictions = take_evictions(key);
+    consolidate_evictions(ai, key, user_id, evictions);
 }
 
 }  // namespace qlume

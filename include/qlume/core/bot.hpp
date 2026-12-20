@@ -70,6 +70,7 @@ struct MergedMessage {
     std::vector<MediaRef> media;          // 消息携带的视频/文件/语音
     std::vector<std::string> forward_ids; // 消息携带的合并转发 id
     std::vector<TriggerInfo> triggers;    // 本轮所有触发者条目（含补充消息）
+    std::int64_t debounce_wait_ms = 0;    // 从首条触发消息到实际调度耗时（含防抖等待）
 };
 
 // 根据输入状态信号调整防抖截止时间；返回是否发生变化。

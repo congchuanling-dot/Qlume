@@ -83,6 +83,7 @@ std::optional<std::string> http_get_bytes(const std::string& url) {
     WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) return std::nullopt;
+    WinHttpSetTimeouts(session.get(), 5000, 10000, 20000, 20000);
 
     // 启用 TLS 1.1/1.2（腾讯 CDN 可能要求）
     const DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
@@ -135,6 +136,7 @@ std::optional<std::string> http_post_json(const std::string& url, const std::str
     WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) return std::nullopt;
+    WinHttpSetTimeouts(session.get(), 5000, 10000, 15000, 15000);
     WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
     if (!connect) return std::nullopt;
     WinHandle request(WinHttpOpenRequest(connect.get(), L"POST", parts.path.c_str(), nullptr,
