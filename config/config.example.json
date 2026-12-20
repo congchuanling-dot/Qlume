@@ -18,6 +18,12 @@
   "heartbeat_timeout_ms": 45000,
   "max_history": 20,
   "group_context_limit": 50,
+  "incomplete_wait_ms": 2000,
+  "incomplete_max_wait_ms": 6000,
+  "user_context_before_count": 10,
+  "user_context_before_seconds": 300,
+  "group_history_backfill_count": 100,
+  "db_path": "data/qlume.db",
   "persona_path": "config/persona.md",
   "data_dir": "data"
 }

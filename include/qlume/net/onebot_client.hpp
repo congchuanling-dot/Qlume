@@ -9,12 +9,28 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "qlume/core/onebot.hpp"
 #include "qlume/net/winhttp_util.hpp"
 
 namespace qlume {
+
+// 引用消息图片拉取结果：had_images 用于区分“没有图片”和“有图但下载失败”
+struct ImageFetchResult {
+    bool had_images = false;
+    std::vector<std::string> data_urls;
+};
+
+// 群成员信息（用于身份/昵称兜底）
+struct MemberInfo {
+    std::int64_t user_id = 0;
+    std::string nickname;
+    std::string card;
+    std::string role;    // owner / admin / member
+    std::string title;
+};
 
 // 连接 SnowLuma 的 OneBot v11 WebSocket 客户端（基于 Windows 原生 WinHTTP）
 class OnebotClient {
@@ -44,14 +60,21 @@ public:
     std::optional<std::string> fetch_image_data_url(const std::string& file) const;
 
     // 拉取被引用（回复）消息中的图片并转 base64 data URL；message_id 为被引用消息 id
-    std::vector<std::string> fetch_quoted_images(std::int64_t message_id) const;
+    // 注意：message_id 为有符号值，负值合法，只有 0 才视为无效
+    ImageFetchResult fetch_quoted_images(std::int64_t message_id) const;
 
-    // 拉取群主/管理员身份摘要（如 "群主：X\n管理员：Y、Z"）；失败返回空字符串
-    std::string fetch_group_roles(std::int64_t group_id) const;
+    // 拉取群消息历史（get_group_msg_history）。
+    // anchor_message_id 为 0 时从最新消息开始；非 0 时以其为锚点翻页，
+    // reverse_order=true 返回锚点及更旧消息，false 返回锚点及更新消息。
+    std::vector<GroupMessage> fetch_group_messages(std::int64_t group_id, int count,
+                                                   std::int64_t anchor_message_id = 0,
+                                                   bool reverse_order = true) const;
 
-    // 拉取群聊最近消息（@ 触发时注入上下文），返回 "发送者(身份): 内容" 多行文本，过滤 self_id
-    std::string fetch_group_history(std::int64_t group_id, int count,
-                                    std::int64_t self_id) const;
+    // 查询群成员信息（带 TTL 缓存，供 sender.role 缺失时兜底）
+    std::optional<MemberInfo> fetch_member_info(std::int64_t group_id,
+                                                std::int64_t user_id) const;
+    // 仅取群身份（owner/admin/member）；失败返回空字符串
+    std::string fetch_member_role(std::int64_t group_id, std::int64_t user_id) const;
 
 private:
     bool connect_ws();
@@ -81,6 +104,14 @@ private:
     std::mutex send_mutex_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
+
+    // 成员信息缓存：key = "group_id:user_id"，TTL 5 分钟
+    struct MemberCacheEntry {
+        MemberInfo info;
+        std::chrono::steady_clock::time_point expires;
+    };
+    mutable std::mutex member_cache_mutex_;
+    mutable std::unordered_map<std::string, MemberCacheEntry> member_cache_;
 };
 
 }  // namespace qlume

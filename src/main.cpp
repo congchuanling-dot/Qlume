@@ -1,11 +1,15 @@
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
 #include "qlume/config.hpp"
 #include "qlume/core/bot.hpp"
+#include "qlume/core/group_store.hpp"
 #include "qlume/core/memory.hpp"
 #include "qlume/core/onebot.hpp"
 #include "qlume/net/ai.hpp"
@@ -19,6 +23,89 @@ BOOL WINAPI ctrl_handler(DWORD) {
     g_stop = true;
     return TRUE;
 }
+
+namespace {
+
+// 群消息数据库路径：未配置 db_path 时使用 data_dir/qlume.db
+std::string resolve_db_path(const qlume::AppConfig& cfg) {
+    if (!cfg.db_path.empty()) return cfg.db_path;
+    return cfg.data_dir + "/qlume.db";
+}
+
+// 组装群聊上下文：
+// 1) 最近群消息（带时间、QQ、昵称/群名片、群身份）
+// 2) 当前提问者身份
+// 3) 提问者在本次 @ 之前的发言
+// 4) 本次 @ 消息与提问后的补充发言
+std::string build_group_context(qlume::GroupStore& store, qlume::OnebotClient& client,
+                                const qlume::AppConfig& cfg, const qlume::MergedMessage& msg,
+                                std::int64_t self_id) {
+    const std::int64_t group_id = msg.key.peer_id;
+    std::string out;
+
+    // 本次触发消息 id 集合：最近群消息里跳过，避免与下方“本次 @ 的消息”重复
+    std::unordered_set<std::int64_t> trigger_ids;
+    for (const auto& t : msg.triggers) {
+        if (t.message_id != 0) trigger_ids.insert(t.message_id);
+    }
+
+    const auto recent = store.recent(group_id, cfg.group_context_limit);
+    std::string recent_lines;
+    for (const auto& m : recent) {
+        if (m.user_id == self_id) continue;   // 不把机器人自己的发言当作人类上下文
+        if (trigger_ids.count(m.message_id) != 0) continue;
+        recent_lines += qlume::format_group_message_line(m) + "\n";
+    }
+    if (!recent_lines.empty()) out += "【群聊最近消息】\n" + recent_lines;
+
+    for (const auto& t : msg.triggers) {
+        std::string name = t.sender_name;
+        std::string role = t.sender_role;
+        // 事件未带身份/昵称时用成员信息兜底（带 TTL 缓存）
+        if (role.empty() || name.empty()) {
+            if (auto info = client.fetch_member_info(group_id, t.sender_id)) {
+                if (role.empty()) role = info->role;
+                if (name.empty()) name = info->card.empty() ? info->nickname : info->card;
+            }
+        }
+        if (name.empty()) name = std::to_string(t.sender_id);
+        const std::string role_text = qlume::role_display_name(role);
+        std::string label = name + "(QQ:" + std::to_string(t.sender_id);
+        if (!role_text.empty()) label += "，" + role_text;
+        label += ")";
+
+        out += "【当前提问者】" + label + "\n";
+
+        const auto before = store.messages_before_user(
+            group_id, t.sender_id, t.event_time, t.message_seq, t.message_id,
+            cfg.user_context_before_seconds, cfg.user_context_before_count);
+        out += "【TA 之前的发言】\n";
+        if (before.empty()) out += "（暂无记录）\n";
+        for (const auto& m : before) out += qlume::format_group_message_line(m) + "\n";
+
+        std::string trig_text = t.trigger_text;
+        if (trig_text.empty()) {
+            if (!t.image_urls.empty()) trig_text = "[图片]";
+            else if (t.quoted_message_id != 0) trig_text = "[引用消息]";
+            else trig_text = "（未输入文本）";
+        }
+        out += "【本次 @ 机器人的消息】\n[" + qlume::format_local_time(t.event_time) + "] " +
+               label + "：" + trig_text + "\n";
+
+        out += "【TA 在提问后的补充发言】\n";
+        if (t.followups.empty()) {
+            out += "（无）\n";
+        } else {
+            for (const auto& f : t.followups) {
+                out += "[" + qlume::format_local_time(f.time) + "] " + label + "：" +
+                       f.text + "\n";
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
 
 int main(int argc, char* argv[]) {
     const bool check_only = argc > 1 && std::string{argv[1]} == "--check";
@@ -50,34 +137,86 @@ int main(int argc, char* argv[]) {
     qlume::OnebotClient client(cfg->onebot.ws_url, cfg->onebot.access_token,
                                cfg->heartbeat_timeout_ms,
                                cfg->onebot.http_url, cfg->onebot.http_access_token);
-    qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads);
     qlume::MemoryManager memory(cfg->data_dir, cfg->max_history);
+    qlume::GroupStore store(resolve_db_path(*cfg));
+    if (!store.ok()) {
+        std::cerr << "无法打开群消息数据库 " << resolve_db_path(*cfg) << ": "
+                  << store.last_error() << '\n';
+        return 1;
+    }
     qlume::Persona persona;
+    qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads,
+                         cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms);
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
+
+    // 每个群首次触发时回填一次历史消息（带锁去重，网络调用只在 Worker 线程发生）
+    std::mutex backfill_mutex;
+    std::unordered_set<std::int64_t> backfill_done;
+    auto ensure_group_backfilled = [&](std::int64_t group_id) {
+        if (cfg->group_history_backfill_count <= 0) return;
+        {
+            std::lock_guard<std::mutex> lock(backfill_mutex);
+            if (!backfill_done.insert(group_id).second) return;
+        }
+        int fetched = 0;
+        std::int64_t anchor = 0;
+        while (fetched < cfg->group_history_backfill_count) {
+            const int remain = cfg->group_history_backfill_count - fetched;
+            const int page = remain > 50 ? 50 : remain;
+            // 带锚点翻页时响应包含锚点本身，因此多请求 1 条来换取 page 条更旧消息
+            const int request_count = (anchor == 0) ? page : (page + 1);
+            const auto batch = client.fetch_group_messages(group_id, request_count, anchor, true);
+            if (batch.empty()) break;
+
+            int inserted = 0;
+            const qlume::GroupMessage* oldest = nullptr;
+            for (const auto& m : batch) {
+                if (store.append(m)) ++inserted;
+                if (oldest == nullptr || m.time < oldest->time ||
+                    (m.time == oldest->time && m.message_seq < oldest->message_seq)) {
+                    oldest = &m;
+                }
+            }
+            fetched += inserted;
+            // 返回不足请求数说明已到最早记录；锚点无进展则停止，避免死循环
+            if (inserted == 0 || static_cast<int>(batch.size()) < request_count ||
+                oldest == nullptr) {
+                break;
+            }
+            if (oldest->message_id == anchor) break;
+            anchor = oldest->message_id;
+        }
+    };
 
     bot.set_merge_callback([&](const qlume::MergedMessage& msg) {
         const bool is_group = (msg.key.type == qlume::MessageType::kGroup);
         const std::int64_t user_id = is_group ? msg.sender_id : msg.key.peer_id;
 
+        // 纯空触发（例如只 @ 没内容且等待超时）不调用 AI
+        if (msg.text.empty() && msg.image_urls.empty() && msg.quoted_message_id == 0) return;
+
+        // 群历史回填（首次触发该群时执行；在 Worker 线程内做网络调用）
+        if (is_group) ensure_group_backfilled(msg.key.peer_id);
+
         // 图片多模态：消息直接携带的 + 引用（回复）消息里的，统一下载转 base64 data URL
         std::vector<std::string> data_urls;
+        bool image_failed = false;
         for (const auto& u : msg.image_urls) {
             if (auto d = client.fetch_image_data_url(u)) data_urls.push_back(*d);
+            else image_failed = true;
         }
-        for (const auto& u : client.fetch_quoted_images(msg.quoted_message_id)) {
-            data_urls.push_back(u);
+        if (msg.quoted_message_id != 0) {
+            const auto quoted = client.fetch_quoted_images(msg.quoted_message_id);
+            data_urls.insert(data_urls.end(), quoted.data_urls.begin(), quoted.data_urls.end());
+            if (quoted.had_images && quoted.data_urls.empty()) image_failed = true;
         }
 
-        // 群上下文：群主/管理员身份 + 最近消息（带身份标注）+ 当前提问者身份
+        // 群上下文：结构化消息（QQ/昵称/身份/时间）+ 提问者前后发言
         std::string gctx;
         if (is_group) {
-            gctx += client.fetch_group_roles(msg.key.peer_id);
-            gctx += client.fetch_group_history(msg.key.peer_id, cfg->group_context_limit, self_id);
-            if (!msg.sender_name.empty()) {
-                gctx += "当前提问者：" + msg.sender_name;
-                if (msg.sender_role == "owner") gctx += "（群主）";
-                else if (msg.sender_role == "admin") gctx += "（管理员）";
-                gctx += "\n";
+            gctx = build_group_context(store, client, *cfg, msg, self_id.load());
+            if (image_failed) {
+                gctx += "【注意】用户发送或引用了图片，但图片下载失败，无法查看图片内容。\n";
             }
         }
 
@@ -100,7 +239,7 @@ int main(int argc, char* argv[]) {
             const auto reply_msgs = qlume::build_reply(bubble, cfg->split_chars);
             for (const auto& segs : reply_msgs) {
                 auto parts = segs;
-                if (is_group && first_msg && msg.message_id > 0) {
+                if (is_group && first_msg && msg.message_id != 0) {
                     parts.insert(parts.begin(), {qlume::ReplySegment::Kind::kReply,
                                                  std::to_string(msg.message_id)});
                 }
@@ -113,10 +252,14 @@ int main(int argc, char* argv[]) {
 
     client.set_message_callback([&](const std::string& json_text) {
         auto msg = qlume::parse_message_event(json_text);
-        if (msg) {
-            self_id = msg->self_id;
-            bot.on_message(*msg);
+        if (!msg) return;
+        self_id = msg->self_id;
+        // 所有群消息先入库（含未 @ 机器人的消息），供上下文与前后发言查询
+        if (msg->type == qlume::MessageType::kGroup) {
+            const auto record = qlume::to_group_message(*msg);
+            if (record.group_id > 0 && record.message_id != 0) store.append(record);
         }
+        bot.on_message(*msg);
     });
 
     SetConsoleCtrlHandler(ctrl_handler, TRUE);

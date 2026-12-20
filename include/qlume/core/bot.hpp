@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +35,27 @@ struct SessionKeyHash {
     }
 };
 
+// 触发后同一人继续补充的一条消息
+struct FollowupMessage {
+    std::int64_t time = 0;   // Unix 秒
+    std::string text;        // 补充文本（纯图片时为 "[图片]"）
+};
+
+// 一次触发（@ 机器人 / 回复机器人 / 私聊）及其后续补充消息
+struct TriggerInfo {
+    std::int64_t sender_id = 0;
+    std::string sender_name;
+    std::string sender_role;
+    std::int64_t message_id = 0;
+    std::int64_t quoted_message_id = 0;
+    std::int64_t event_time = 0;          // 触发消息时间（Unix 秒）
+    std::int64_t message_seq = 0;         // 触发消息序号（同秒消息排序用）
+    std::string trigger_text;             // 触发消息原始文本
+    std::string text;                     // 触发文本 + 后续补充合并（用于本轮提问）
+    std::vector<FollowupMessage> followups;   // 触发后同一人的补充消息
+    std::vector<std::string> image_urls;      // 触发及补充消息携带的图片地址
+};
+
 // 防抖合并后投递给上层的任务信息（也是 MergeCallback 的参数）
 struct MergedMessage {
     SessionKey key;
@@ -44,7 +66,13 @@ struct MergedMessage {
     std::int64_t quoted_message_id = 0;   // 最后一条触发消息引用（回复）的原消息 id
     std::string text;                     // 合并后的纯文本
     std::vector<std::string> image_urls;  // 消息直接携带的图片地址
+    std::vector<TriggerInfo> triggers;    // 本轮所有触发者条目（含补充消息）
 };
+
+// 判断一段文本是否明显没说完（用于自适应等待后续补充消息）。
+// 规则：空文本、以逗号/冒号/分号/破折号/省略号结尾、括号引号未闭合、
+// 以承接词（然后/还有/但是…）结尾均视为未说完。
+bool is_likely_incomplete(std::string_view text);
 
 // 业务引擎：触发判定、防抖合并、Worker 池调度、每会话串行
 class BotEngine {
@@ -52,7 +80,8 @@ public:
     // 防抖到期后，把合并好的消息交给上层处理（在 Worker 线程中执行）
     using MergeCallback = std::function<void(const MergedMessage&)>;
 
-    BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2);
+    BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2,
+              int incomplete_wait_ms = 2000, int incomplete_max_wait_ms = 6000);
     ~BotEngine();
 
     BotEngine(const BotEngine&) = delete;
@@ -60,7 +89,7 @@ public:
 
     void set_merge_callback(MergeCallback cb);
 
-    // 收到一条消息后的入口：触发判定 + 写入防抖缓冲
+    // 收到一条消息后的入口：触发判定 + 写入/续接防抖缓冲
     void on_message(const IncomingMessage& msg);
 
     // 停止调度线程与 Worker 池
@@ -71,23 +100,29 @@ public:
     static SessionKey session_key(const IncomingMessage& msg);
 
 private:
-    struct Pending {
-        std::string text;
-        std::int64_t sender_id = 0;
-        std::string sender_name;
-        std::string sender_role;
-        std::int64_t message_id = 0;
-        std::int64_t quoted_message_id = 0;
-        std::vector<std::string> image_urls;
-        std::chrono::steady_clock::time_point first_at;
+    // 单条触发记录（含定时状态）
+    struct PendingEntry {
+        TriggerInfo info;
+        std::chrono::steady_clock::time_point started_at;
         std::chrono::steady_clock::time_point last_at;
+        bool awaiting_more = false;   // 最近一次判断为“没说完”，等待补充
+        bool ready_now = false;       // 补充后刚刚说完整，立即到期
     };
+
+    struct Pending {
+        std::vector<PendingEntry> entries;
+    };
+
+    // 计算条目的到期时间：未说完走 incomplete 等待，完整走普通防抖
+    std::chrono::steady_clock::time_point deadline_of(const PendingEntry& entry) const;
 
     void scheduler_loop();
     void worker_loop();
 
     int debounce_ms_;
     int debounce_max_ms_;
+    int incomplete_wait_ms_;
+    int incomplete_max_wait_ms_;
 
     mutable std::mutex mutex_;      // mutable：供 const 方法加锁
     std::condition_variable cv_;       // 调度线程等待

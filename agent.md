@@ -47,8 +47,9 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 |---|---|---|---|
 | config | `config.hpp/.cpp` | JSON 配置加载 + 校验 | nlohmann/json |
 | persona | `persona.hpp/.cpp` | 人格 system prompt 热加载 | 无 |
-| onebot | `core/onebot.hpp/.cpp` | 消息模型 + 事件解析（纯函数） | nlohmann/json |
-| bot | `core/bot.hpp/.cpp` | 触发/防抖/Worker 池/分片 | onebot |
+| onebot | `core/onebot.hpp/.cpp` | 消息/群消息模型 + 事件解析 + 摘要格式化（纯函数） | nlohmann/json |
+| bot | `core/bot.hpp/.cpp` | 触发/防抖/自适应续接等待/Worker 池/分片 | onebot |
+| group_store | `core/group_store.hpp/.cpp` | 群消息 SQLite 仓库（全量持久化、历史回填、按人前后查询） | onebot, sqlite3 |
 | memory | `core/memory.hpp/.cpp` | 短期滑窗 + 长期记忆 + LLM 编排 | bot, ai |
 | ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS） | winhttp_util |
 | onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳） | winhttp_util |
@@ -101,9 +102,9 @@ Qlume/
 │  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
 ├─ include/qlume/            # 头文件，按 core / net / 顶层分层
 ├─ src/                      # 实现，与头文件一一对应
-├─ tests/                    # test_*.cpp，一个模块一个
-├─ third_party/              # nlohmann/json.hpp（勿改动）
-└─ build/ data/              # 构建产物 / 运行时数据（勿提交）
+├─ tests/                    # test_*.cpp，一个模块一个（含 test_group_store.cpp）
+├─ third_party/              # nlohmann/json.hpp + sqlite/sqlite3.c/.h（勿改动）
+└─ build/ data/              # 构建产物 / 运行时数据（勿提交，群消息库 data/qlume.db）
 ```
 
 - **一个头文件配一个实现文件，文件名一致**；禁止零散小文件，同类功能合并到同一文件。
@@ -122,10 +123,11 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\C
 cmake --preset win64
 cmake --build --preset win64
 
-# 三个测试，全部 exit 0 才算通过
+# 四个测试，全部 exit 0 才算通过
 .\build\test_onebot.exe
 .\build\test_bot.exe
 .\build\test_memory.exe
+.\build\test_group_store.exe
 ```
 
 - **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。
@@ -191,13 +193,13 @@ cmake --build --preset win64
 
 ## 5. 必须严格遵守的规则与注意事项
 
-1. **不要引入 vcpkg / IXWebSocket / libcurl**。项目已用 WinHTTP 替代，README 早期阶段描述过这三者但属历史内容；新代码不得把它们加回来。
+1. **不要引入 vcpkg / IXWebSocket / libcurl**。项目已用 WinHTTP 替代，README 早期阶段描述过这三者但属历史内容；新代码不得把它们加回来。SQLite 统一使用 `third_party/sqlite` 的官方 amalgamation（`sqlite3.c/.h`）静态编译，不走 vcpkg。
 2. **保留 `/utf-8` 编译选项**（MSVC 下）：源码含中文注释，缺了会触发 `C4819` 并吞掉后续代码。
 3. **头文件不 `using namespace std`**，实现文件也尽量用 `std::` 前缀。
 4. **分片必须沿 UTF-8 码点/标点边界**，禁止按 `char` 硬切中文（中文 3 字节）。
 5. **回调/调度线程不得做阻塞网络调用**，否则单会话卡住全站（历史 bug 教训）。
 6. **长文/记忆历史数据**写入 `data/`，加锁 + 原子写（临时文件 + `rename`），禁止直接覆盖写。
-7. **阶段 8 剩余项**：敏感词校验、Function Calling、SQLite、RAG、语音——做之前先与用户确认优先级，不要擅自开工。（已实现：表情包、图片多模态、流式输出、联网搜索、群聊引用回复、`[[noreply]]`/`[[split]]`、群上下文注入）
+7. **阶段 8 剩余项**：敏感词校验、Function Calling、RAG、语音——做之前先与用户确认优先级，不要擅自开工。（已实现：表情包、图片多模态、流式输出、联网搜索、群聊引用回复、`[[noreply]]`/`[[split]]`、群上下文注入、SQLite 群消息全量持久化与提问者前后发言上下文）
 8. **改 `CMakeLists.txt` 后必须重新 `cmake --preset win64`** 再构建，直接 `--build` 可能沿用旧生成文件。
 9. **不写死密钥**：API key 一律走环境变量；新增任何密钥类配置只能进 `config.example.json` 占位，不写真实值。
 10. **测试可重复**：测试若产生临时文件（如 `test_memory` 的 `data/`），必须在用例开头清理、结尾移除，避免二次运行失败。

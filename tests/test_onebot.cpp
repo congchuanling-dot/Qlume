@@ -137,5 +137,132 @@ int main() {
         assert(m->reply_to_bot == false);   // 引用的不是机器人
     }
 
+    // ---- 新增字段：时间、序号、昵称/群名片、群名 ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"group_name":"测试群","user_id":987654,
+            "self_id":3414206421,"message_id":-321,"message_seq":77,
+            "time":1700000000,
+            "sender":{"nickname":"小明","card":"群名片A","role":"admin"},
+            "message":[{"type":"text","data":{"text":"你好"}}]
+        })";
+        const auto m = qlume::parse_message_event(json);
+        assert(m.has_value());
+        assert(m->time == 1700000000);
+        assert(m->message_seq == 77);
+        assert(m->group_name == "测试群");
+        assert(m->message_id == -321);
+        assert(m->sender_nickname == "小明");
+        assert(m->sender_card == "群名片A");
+        assert(m->sender_name == "群名片A");
+        assert(m->sender_role == "admin");
+    }
+
+    // ---- 群消息持久化解析：摘要包含图片/@/表情 ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"user_id":987654,"self_id":3414206421,
+            "message_id":-888,"time":1700000001,"message_seq":78,
+            "sender":{"nickname":"小明","card":"","role":"owner","title":"头衔"},
+            "message":[
+                {"type":"at","data":{"qq":"123"}},
+                {"type":"text","data":{"text":" 看图"}},
+                {"type":"image","data":{"url":"http://x/a.png","file":"a.png"}},
+                {"type":"face","data":{"id":"1"}}
+            ]
+        })";
+        const auto gm = qlume::parse_group_message(json);
+        assert(gm.has_value());
+        assert(gm->group_id == 123456);
+        assert(gm->message_id == -888);
+        assert(gm->user_id == 987654);
+        assert(gm->time == 1700000001);
+        assert(gm->message_seq == 78);
+        assert(gm->nickname == "小明");
+        assert(gm->card.empty());
+        assert(gm->role == "owner");
+        assert(gm->title == "头衔");
+        assert(gm->content == "[@123] 看图[图片][表情]");
+        assert(gm->segments_json.find("image") != std::string::npos);
+    }
+
+    // ---- 群消息解析：非群消息/无消息 ID/非法 JSON 均返回 nullopt ----
+    {
+        const std::string priv = R"({
+            "post_type":"message","message_type":"private",
+            "user_id":987654,"self_id":3414206421,"message_id":1,
+            "message":[{"type":"text","data":{"text":"hi"}}]
+        })";
+        assert(!qlume::parse_group_message(priv).has_value());
+        assert(!qlume::parse_group_message("not a json").has_value());
+        const std::string no_id = R"({
+            "message_type":"group","group_id":123456,"user_id":987654,
+            "message":[{"type":"text","data":{"text":"hi"}}]
+        })";
+        assert(!qlume::parse_group_message(no_id).has_value());
+    }
+
+    // ---- 历史消息对象（无 post_type）也能解析 ----
+    {
+        const std::string json = R"({
+            "time":1700000002,"message_type":"group","sub_type":"normal",
+            "message_id":-100,"real_id":-100,"group_id":123456,"user_id":111,
+            "sender":{"user_id":111,"nickname":"历史用户","card":"","role":"member"},
+            "message":[{"type":"reply","data":{"id":"-99"}},
+                       {"type":"text","data":{"text":"历史消息"}}]
+        })";
+        const auto gm = qlume::parse_group_message(json);
+        assert(gm.has_value());
+        assert(gm->message_id == -100);
+        assert(gm->user_id == 111);
+        assert(gm->content == "历史消息");
+    }
+
+    // ---- to_group_message + 角色中文名 + 上下文行格式化 ----
+    {
+        const std::string json = R"({
+            "post_type":"message","message_type":"group",
+            "group_id":123456,"user_id":987654,"self_id":3414206421,
+            "message_id":-5,"time":1700000000,"message_seq":9,
+            "sender":{"nickname":"昵称A","card":"名片A","role":"admin"},
+            "message":[
+                {"type":"image","data":{"url":"http://x/a.png","file":"a.png"}},
+                {"type":"text","data":{"text":"看图"}}
+            ]
+        })";
+        const auto m = qlume::parse_message_event(json);
+        assert(m.has_value());
+        const auto gm = qlume::to_group_message(*m);
+        assert(gm.group_id == 123456);
+        assert(gm.message_id == -5);
+        assert(gm.nickname == "昵称A");
+        assert(gm.card == "名片A");
+        assert(gm.role == "admin");
+        assert(gm.content == "[图片]看图");
+        assert(qlume::role_display_name("owner") == "群主");
+        assert(qlume::role_display_name("admin") == "管理员");
+        assert(qlume::role_display_name("member") == "普通成员");
+        assert(!qlume::format_local_time(1700000000).empty());
+        const auto line = qlume::format_group_message_line(gm);
+        assert(line.find("名片A") != std::string::npos);
+        assert(line.find("昵称A") != std::string::npos);
+        assert(line.find("QQ:987654") != std::string::npos);
+        assert(line.find("管理员") != std::string::npos);
+        assert(line.find("看图") != std::string::npos);
+    }
+
+    // ---- format_segments：普通文本/at 全体/回复段忽略 ----
+    {
+        using qlume::MessageSegment;
+        using qlume::SegmentType;
+        std::vector<MessageSegment> segs;
+        MessageSegment a; a.type = SegmentType::kText; a.text = "hi"; segs.push_back(a);
+        MessageSegment b; b.type = SegmentType::kAt; b.target_id = 0; segs.push_back(b);
+        MessageSegment c; c.type = SegmentType::kReply; c.message_id = 1; segs.push_back(c);
+        assert(qlume::format_segments(segs) == "hi[@全体成员]");
+    }
+
     return 0;
 }

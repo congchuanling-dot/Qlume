@@ -45,6 +45,12 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.heartbeat_timeout_ms = j.value("heartbeat_timeout_ms", 45000);
         cfg.max_history = j.value("max_history", 20);
         cfg.group_context_limit = j.value("group_context_limit", 15);
+        cfg.incomplete_wait_ms = j.value("incomplete_wait_ms", 2000);
+        cfg.incomplete_max_wait_ms = j.value("incomplete_max_wait_ms", 6000);
+        cfg.user_context_before_count = j.value("user_context_before_count", 10);
+        cfg.user_context_before_seconds = j.value("user_context_before_seconds", 300);
+        cfg.group_history_backfill_count = j.value("group_history_backfill_count", 100);
+        cfg.db_path = j.value("db_path", std::string{});
         cfg.persona_path = j.value("persona_path", std::string{"config/persona.md"});
         cfg.data_dir = j.value("data_dir", std::string{"data"});
         return cfg;

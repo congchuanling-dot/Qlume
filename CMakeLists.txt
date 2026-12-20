@@ -1,11 +1,25 @@
 cmake_minimum_required(VERSION 3.14)
-project(qlume LANGUAGES CXX)
+project(qlume LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 生成 compile_commands.json，供 clangd 等语言服务做符号跳转
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# SQLite amalgamation（third_party/sqlite/sqlite3.c），编译为静态库避免重复编译
+add_library(qlume_sqlite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(qlume_sqlite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+target_compile_definitions(qlume_sqlite PRIVATE
+    SQLITE_THREADSAFE=1
+    SQLITE_OMIT_LOAD_EXTENSION
+)
+if(MSVC)
+    # 第三方 C 源码关闭警告，业务代码的 /W4 不受影响
+    target_compile_options(qlume_sqlite PRIVATE /w)
+else()
+    target_compile_options(qlume_sqlite PRIVATE -w)
+endif()
 
 # 网络使用 Windows 原生 WinHTTP（winhttp.lib），无需第三方网络库
 add_executable(qlume
@@ -14,6 +28,7 @@ add_executable(qlume
     src/persona.cpp
     src/core/onebot.cpp
     src/core/bot.cpp
+    src/core/group_store.cpp
     src/core/memory.cpp
     src/net/onebot_client.cpp
     src/net/ai.cpp
@@ -36,15 +51,22 @@ add_executable(test_memory
     src/net/ai.cpp
 )
 
-foreach(target qlume test_onebot test_bot test_memory)
+add_executable(test_group_store
+    tests/test_group_store.cpp
+    src/core/group_store.cpp
+    src/core/onebot.cpp
+)
+
+foreach(target qlume test_onebot test_bot test_memory test_group_store)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 endforeach()
 
-target_link_libraries(qlume PRIVATE winhttp)
+target_link_libraries(qlume PRIVATE winhttp qlume_sqlite)
 target_link_libraries(test_memory PRIVATE winhttp)
+target_link_libraries(test_group_store PRIVATE qlume_sqlite)
 
 # 语言服务默认从源文件目录向上找 compile_commands.json，复制一份到项目根目录
 add_custom_target(compile_commands ALL
@@ -56,11 +78,11 @@ add_custom_target(compile_commands ALL
 
 if(MSVC)
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
-    foreach(target qlume test_onebot test_bot test_memory)
+    foreach(target qlume test_onebot test_bot test_memory test_group_store)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
     endforeach()
 else()
-    foreach(target qlume test_onebot test_bot test_memory)
+    foreach(target qlume test_onebot test_bot test_memory test_group_store)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()

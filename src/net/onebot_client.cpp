@@ -169,6 +169,28 @@ std::optional<std::string> http_post_json(const std::string& url, const std::str
     return out;
 }
 
+// 解析 OneBot Action HTTP 响应：要求 status == "ok"，返回 data 字段
+std::optional<nlohmann::json> parse_action_data(const std::string& body) {
+    try {
+        const auto j = nlohmann::json::parse(body);
+        if (!j.is_object()) return std::nullopt;
+        if (j.value("status", "") != "ok") return std::nullopt;
+        const auto it = j.find("data");
+        if (it == j.end()) return std::nullopt;
+        return *it;
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
+}
+
+// 读取 JSON 对象字符串字段（缺失/类型不符返回空串）
+std::string json_str_field(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
 }  // namespace
 
 OnebotClient::OnebotClient(std::string ws_url, std::string access_token, int heartbeat_timeout_ms,
@@ -407,105 +429,114 @@ std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string&
     return "data:" + mime + ";base64," + base64_encode(*bytes);
 }
 
-std::vector<std::string> OnebotClient::fetch_quoted_images(std::int64_t message_id) const {
-    std::vector<std::string> out;
-    if (message_id <= 0 || http_url_.empty()) return out;
+ImageFetchResult OnebotClient::fetch_quoted_images(std::int64_t message_id) const {
+    ImageFetchResult result;
+    // SnowLuma 的 message_id 为有符号 32 位，负值合法；只有 0 才无效
+    if (message_id == 0 || http_url_.empty()) return result;
 
     nlohmann::json req;
     req["message_id"] = message_id;
     const auto resp = http_post_json(http_url_ + "/get_msg", req.dump(), http_access_token_);
-    if (!resp) return out;
+    if (!resp) return result;
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return result;
     try {
-        const auto j = nlohmann::json::parse(*resp);
-        const auto& segs = j.at("data").at("message");
-        for (const auto& seg : segs) {
-            if (seg.value("type", "") != "image") continue;
-            const auto& d = seg.value("data", nlohmann::json::object());
-            std::string ref = d.value("url", "");
-            if (ref.empty()) ref = d.value("file", "");
+        const auto it = data->find("message");
+        if (it == data->end() || !it->is_array()) return result;
+        for (const auto& seg : *it) {
+            if (!seg.is_object() || json_str_field(seg, "type") != "image") continue;
+            result.had_images = true;
+            const auto data_it = seg.find("data");
+            if (data_it == seg.end() || !data_it->is_object()) continue;
+            const auto& d = *data_it;
+            std::string ref = json_str_field(d, "url");
+            if (ref.empty()) ref = json_str_field(d, "file");
             if (ref.empty()) continue;
-            if (auto data_url = fetch_image_data_url(ref)) out.push_back(*data_url);
+            if (auto data_url = fetch_image_data_url(ref)) result.data_urls.push_back(*data_url);
+        }
+    } catch (const nlohmann::json::exception&) {
+    }
+    return result;
+}
+
+std::vector<GroupMessage> OnebotClient::fetch_group_messages(std::int64_t group_id, int count,
+                                                             std::int64_t anchor_message_id,
+                                                             bool reverse_order) const {
+    std::vector<GroupMessage> out;
+    if (group_id <= 0 || count <= 0 || http_url_.empty()) return out;
+    if (count > 500) count = 500;
+
+    nlohmann::json req;
+    req["group_id"] = group_id;
+    req["count"] = count;
+    // 省略 message_id 时从最新消息开始；reverse_order 仅在提供了锚点时生效
+    if (anchor_message_id != 0) {
+        req["message_id"] = anchor_message_id;
+        req["reverse_order"] = reverse_order;
+    }
+    const auto resp = http_post_json(http_url_ + "/get_group_msg_history", req.dump(),
+                                     http_access_token_);
+    if (!resp) return out;
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return out;
+    try {
+        const auto it = data->find("messages");
+        if (it == data->end() || !it->is_array()) return out;
+        for (const auto& item : *it) {
+            if (!item.is_object()) continue;
+            if (auto parsed = parse_group_message(item.dump())) {
+                out.push_back(std::move(*parsed));
+            }
         }
     } catch (const nlohmann::json::exception&) {
     }
     return out;
 }
 
-std::string OnebotClient::fetch_group_roles(std::int64_t group_id) const {
-    if (http_url_.empty()) return {};
+std::optional<MemberInfo> OnebotClient::fetch_member_info(std::int64_t group_id,
+                                                          std::int64_t user_id) const {
+    if (group_id <= 0 || user_id <= 0 || http_url_.empty()) return std::nullopt;
+    const std::string key = std::to_string(group_id) + ":" + std::to_string(user_id);
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(member_cache_mutex_);
+        const auto it = member_cache_.find(key);
+        if (it != member_cache_.end() && it->second.expires > now) {
+            return it->second.info;
+        }
+    }
+
     nlohmann::json req;
     req["group_id"] = group_id;
-    const auto resp = http_post_json(http_url_ + "/get_group_member_list", req.dump(),
+    req["user_id"] = user_id;
+    const auto resp = http_post_json(http_url_ + "/get_group_member_info", req.dump(),
                                      http_access_token_);
-    if (!resp) return {};
+    if (!resp) return std::nullopt;
+    const auto data = parse_action_data(*resp);
+    if (!data || !data->is_object()) return std::nullopt;
+
+    MemberInfo info;
     try {
-        const auto j = nlohmann::json::parse(*resp);
-        const auto& members = j.at("data");
-        std::string owner;
-        std::string admins;
-        for (const auto& m : members) {
-            const std::string role = m.value("role", "");
-            std::string name = m.value("card", "");
-            if (name.empty()) name = m.value("nickname", "");
-            if (name.empty()) name = std::to_string(m.value("user_id", std::int64_t{0}));
-            if (role == "owner") {
-                owner = name;
-            } else if (role == "admin") {
-                if (!admins.empty()) admins += "、";
-                admins += name;
-            }
-        }
-        std::string out;
-        if (!owner.empty()) out += "群主：" + owner + "\n";
-        if (!admins.empty()) out += "管理员：" + admins + "\n";
-        return out;
+        info.user_id = data->value("user_id", user_id);
+        info.nickname = json_str_field(*data, "nickname");
+        info.card = json_str_field(*data, "card");
+        info.role = json_str_field(*data, "role");
+        info.title = json_str_field(*data, "title");
     } catch (const nlohmann::json::exception&) {
-        return {};
+        return std::nullopt;
     }
+
+    {
+        std::lock_guard<std::mutex> lock(member_cache_mutex_);
+        member_cache_[key] = MemberCacheEntry{
+            info, now + std::chrono::seconds(300)};
+    }
+    return info;
 }
 
-std::string OnebotClient::fetch_group_history(std::int64_t group_id, int count,
-                                              std::int64_t self_id) const {
-    if (http_url_.empty()) return {};
-    nlohmann::json req;
-    req["group_id"] = group_id;
-    req["count"] = count;
-    req["reverse_order"] = true;   // 最新在前
-    const auto resp = http_post_json(http_url_ + "/get_group_msg_history", req.dump(),
-                                     http_access_token_);
-    if (!resp) return {};
-    try {
-        const auto j = nlohmann::json::parse(*resp);
-        const auto& msgs = j.at("data").at("messages");
-        std::vector<std::string> lines;
-        for (const auto& m : msgs) {
-            if (m.value("user_id", std::int64_t{0}) == self_id) continue;   // 过滤机器人自己
-            const auto& sender = m.value("sender", nlohmann::json::object());
-            std::string name = sender.value("card", "");
-            if (name.empty()) name = sender.value("nickname", "");
-            if (name.empty()) name = std::to_string(m.value("user_id", std::int64_t{0}));
-            // 标注群内身份：群主 / 管理员
-            const std::string role = sender.value("role", "");
-            if (role == "owner") name += "（群主）";
-            else if (role == "admin") name += "（管理员）";
-
-            std::string text;
-            for (const auto& seg : m.value("message", nlohmann::json::array())) {
-                const auto type = seg.value("type", "");
-                if (type == "text") text += seg.at("data").value("text", "");
-                else if (type == "image") text += "[图片]";
-                else if (type == "at") text += "[@]";
-            }
-            if (text.empty()) continue;
-            lines.push_back(name + ": " + text);
-        }
-        // reverse_order=true 返回新→旧，反转为旧→新
-        std::string out;
-        for (auto it = lines.rbegin(); it != lines.rend(); ++it) out += *it + "\n";
-        return out;
-    } catch (const nlohmann::json::exception&) {
-        return {};
-    }
+std::string OnebotClient::fetch_member_role(std::int64_t group_id, std::int64_t user_id) const {
+    const auto info = fetch_member_info(group_id, user_id);
+    return info ? info->role : std::string{};
 }
 
 void OnebotClient::cleanup() {

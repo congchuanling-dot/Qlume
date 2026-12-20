@@ -1,6 +1,7 @@
 #include "qlume/core/onebot.hpp"
 
 #include <cctype>
+#include <ctime>
 
 #include <nlohmann/json.hpp>
 
@@ -8,7 +9,7 @@ namespace qlume {
 
 namespace {
 
-// 把 OneBot 里以字符串形式携带的 QQ 号/消息 id 安全转成整数
+// 把 OneBot 里以字符串形式携带的 QQ 号/消息 id 安全转成整数（支持负值）
 std::int64_t parse_i64(const std::string& s) {
     if (s.empty()) return 0;
     try {
@@ -22,11 +23,114 @@ std::int64_t parse_i64(const std::string& s) {
 std::int64_t json_i64(const nlohmann::json& v) {
     if (v.is_string()) return parse_i64(v.get<std::string>());
     if (v.is_number_integer()) return v.get<std::int64_t>();
+    if (v.is_number_unsigned()) return static_cast<std::int64_t>(v.get<std::uint64_t>());
     return 0;
+}
+
+// 读取对象字段并转 int64；字段不存在/类型不符返回 0
+std::int64_t field_i64(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object()) return 0;
+    const auto it = obj.find(key);
+    if (it == obj.end()) return 0;
+    return json_i64(*it);
+}
+
+// 读取对象字符串字段；不存在/不是字符串返回空串
+std::string field_str(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object()) return {};
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
+// 把 OneBot 消息段数组（或 CQ 字符串）转成可读文本摘要，供存储与群上下文展示
+std::string summarize_segments_json(const nlohmann::json& message) {
+    if (message.is_string()) return message.get<std::string>();
+    if (!message.is_array()) return {};
+    std::string out;
+    for (const auto& seg : message) {
+        if (!seg.is_object()) continue;
+        const std::string type = field_str(seg, "type");
+        nlohmann::json data = nlohmann::json::object();
+        const auto data_it = seg.find("data");
+        if (data_it != seg.end() && data_it->is_object()) data = *data_it;
+
+        if (type == "text") {
+            out += field_str(data, "text");
+        } else if (type == "image") {
+            out += "[图片]";
+        } else if (type == "face") {
+            out += "[表情]";
+        } else if (type == "at") {
+            const auto it = data.find("qq");
+            if (it != data.end() && it->is_string() && it->get<std::string>() == "all") {
+                out += "[@全体成员]";
+            } else {
+                const std::string name = field_str(data, "name");
+                if (!name.empty()) out += "[@" + name + "]";
+                else if (it != data.end()) out += "[@" + std::to_string(json_i64(*it)) + "]";
+                else out += "[@]";
+            }
+        } else if (type == "reply") {
+            // 引用关系由 quoted_message_id 单独表达，摘要里不重复展示
+        } else if (type == "record" || type == "voice") {
+            out += "[语音]";
+        } else if (type == "video") {
+            out += "[视频]";
+        } else if (type == "file") {
+            out += "[文件]";
+        } else if (type == "mface") {
+            out += "[表情]";
+        } else if (type == "json") {
+            out += "[卡片]";
+        } else if (type == "xml") {
+            out += "[XML卡片]";
+        } else if (type == "markdown") {
+            out += "[Markdown]";
+        } else if (type == "poke") {
+            out += "[戳一戳]";
+        } else if (type == "forward") {
+            out += "[合并转发]";
+        } else if (!type.empty()) {
+            out += "[" + type + "]";
+        }
+    }
+    return out;
+}
+
+// 把解析后的 MessageSegment 重新序列化成 OneBot 段数组 JSON（用于持久化）
+std::string serialize_segments_json(const std::vector<MessageSegment>& segments) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& s : segments) {
+        switch (s.type) {
+            case SegmentType::kText:
+                arr.push_back({{"type", "text"}, {"data", {{"text", s.text}}}});
+                break;
+            case SegmentType::kAt:
+                arr.push_back({{"type", "at"},
+                               {"data", {{"qq", s.target_id == 0 ? "all"
+                                                                 : std::to_string(s.target_id)}}}});
+                break;
+            case SegmentType::kImage:
+                arr.push_back({{"type", "image"}, {"data", {{"url", s.url}, {"file", s.file}}}});
+                break;
+            case SegmentType::kFace:
+                arr.push_back({{"type", "face"}, {"data", {{"id", s.text}}}});
+                break;
+            case SegmentType::kReply:
+                arr.push_back({{"type", "reply"},
+                               {"data", {{"id", std::to_string(s.message_id)}}}});
+                break;
+            case SegmentType::kUnknown:
+                break;
+        }
+    }
+    return arr.dump();
 }
 
 // 判断 text[pos] 是否是可断句标点的起点，返回其占用字节数（0 表示不是）
 std::size_t punct_len(const std::string& text, std::size_t pos) {
+    if (pos >= text.size()) return 0;
     const unsigned char c = static_cast<unsigned char>(text[pos]);
     if (c == '\n' || c == ' ' || c == '!' || c == '?' || c == ';' ||
         c == ':' || c == ',' || c == '.') {
@@ -112,13 +216,15 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;  // 非法 JSON：调用方决定如何处理
     }
+    if (!j.is_object()) return std::nullopt;
 
-    if (j.value("post_type", "") != "message") {
+    const auto post_type = field_str(j, "post_type");
+    if (post_type != "message" && post_type != "message_sent") {
         return std::nullopt;  // 不是消息事件
     }
 
     IncomingMessage msg;
-    const auto msg_type = j.value("message_type", "");
+    const auto msg_type = field_str(j, "message_type");
     if (msg_type == "private") {
         msg.type = MessageType::kPrivate;
     } else if (msg_type == "group") {
@@ -127,49 +233,137 @@ std::optional<IncomingMessage> parse_message_event(std::string_view json_text) {
         msg.type = MessageType::kUnknown;
     }
 
-    msg.peer_id = j.value("group_id", j.value("user_id", std::int64_t{0}));
-    msg.sender_id = j.value("user_id", std::int64_t{0});
-    msg.self_id = j.value("self_id", std::int64_t{0});
-    msg.message_id = j.value("message_id", std::int64_t{0});
+    const std::int64_t group_id = field_i64(j, "group_id");
+    const std::int64_t user_id = field_i64(j, "user_id");
+    msg.peer_id = (msg.type == MessageType::kGroup) ? group_id : user_id;
+    msg.sender_id = user_id;
+    msg.self_id = field_i64(j, "self_id");
+    msg.message_id = field_i64(j, "message_id");
+    msg.time = field_i64(j, "time");
+    msg.message_seq = field_i64(j, "message_seq");
+    msg.group_name = field_str(j, "group_name");
 
-    const auto& sender = j.value("sender", nlohmann::json::object());
-    std::string name = sender.value("card", "");
-    if (name.empty()) name = sender.value("nickname", "");
-    msg.sender_name = std::move(name);
-    msg.sender_role = sender.value("role", "");
+    nlohmann::json sender = nlohmann::json::object();
+    const auto sender_it = j.find("sender");
+    if (sender_it != j.end() && sender_it->is_object()) sender = *sender_it;
+    msg.sender_nickname = field_str(sender, "nickname");
+    msg.sender_card = field_str(sender, "card");
+    // 兼容旧字段：群名片优先、昵称回退
+    msg.sender_name = msg.sender_card.empty() ? msg.sender_nickname : msg.sender_card;
+    msg.sender_role = field_str(sender, "role");
 
     // 遍历段数组：保留原始段 + 拼接纯文本 + 判定 @ / 回复
-    for (const auto& seg : j.value("message", nlohmann::json::array())) {
-        const auto type = seg.value("type", "");
-        MessageSegment s;
-        if (type == "text") {
-            s.type = SegmentType::kText;
-            s.text = seg.at("data").value("text", "");
-            msg.text += s.text;
-        } else if (type == "at") {
-            s.type = SegmentType::kAt;
-            s.target_id = parse_i64(seg.at("data").value("qq", ""));
-            if (s.target_id == msg.self_id) msg.mentioned = true;
-        } else if (type == "image") {
-            s.type = SegmentType::kImage;
-            s.url = seg.at("data").value("url", "");
-            s.file = seg.at("data").value("file", "");
-        } else if (type == "face") {
-            s.type = SegmentType::kFace;
-            s.text = seg.at("data").value("id", "");
-        } else if (type == "reply") {
-            s.type = SegmentType::kReply;
-            const auto& data = seg.at("data");
-            s.target_id = json_i64(data.value("user_id", nlohmann::json()));
-            s.message_id = json_i64(data.value("id", nlohmann::json()));
-            msg.quoted_message_id = s.message_id;
-            if (s.target_id == msg.self_id) msg.reply_to_bot = true;
-        } else {
-            s.type = SegmentType::kUnknown;
+    const auto msg_it = j.find("message");
+    if (msg_it != j.end() && msg_it->is_array()) {
+        for (const auto& seg : *msg_it) {
+            if (!seg.is_object()) continue;
+            const auto type = field_str(seg, "type");
+            nlohmann::json data = nlohmann::json::object();
+            const auto data_it = seg.find("data");
+            if (data_it != seg.end() && data_it->is_object()) data = *data_it;
+
+            MessageSegment s;
+            if (type == "text") {
+                s.type = SegmentType::kText;
+                s.text = field_str(data, "text");
+                msg.text += s.text;
+            } else if (type == "at") {
+                s.type = SegmentType::kAt;
+                const auto it = data.find("qq");
+                if (it != data.end() && it->is_string() &&
+                    it->get<std::string>() == "all") {
+                    s.target_id = 0;
+                } else if (it != data.end()) {
+                    s.target_id = json_i64(*it);
+                }
+                if (msg.self_id != 0 && s.target_id == msg.self_id) msg.mentioned = true;
+            } else if (type == "image") {
+                s.type = SegmentType::kImage;
+                s.url = field_str(data, "url");
+                s.file = field_str(data, "file");
+            } else if (type == "face") {
+                s.type = SegmentType::kFace;
+                const auto it = data.find("id");
+                if (it != data.end()) {
+                    s.text = it->is_string() ? it->get<std::string>()
+                                             : std::to_string(json_i64(*it));
+                }
+            } else if (type == "reply") {
+                s.type = SegmentType::kReply;
+                s.target_id = field_i64(data, "user_id");
+                s.message_id = field_i64(data, "id");
+                msg.quoted_message_id = s.message_id;
+                if (msg.self_id != 0 && s.target_id == msg.self_id) msg.reply_to_bot = true;
+            } else {
+                s.type = SegmentType::kUnknown;
+            }
+            msg.segments.push_back(std::move(s));
         }
-        msg.segments.push_back(std::move(s));
     }
     return msg;
+}
+
+std::optional<GroupMessage> parse_group_message(std::string_view json_text) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_text);
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
+    if (!j.is_object()) return std::nullopt;
+
+    // 群消息：message_type 为 group，或历史/事件对象里带有效 group_id
+    const std::string msg_type = field_str(j, "message_type");
+    const std::int64_t group_id = field_i64(j, "group_id");
+    if (msg_type == "private" || group_id <= 0) return std::nullopt;
+
+    GroupMessage out;
+    out.group_id = group_id;
+    out.message_id = field_i64(j, "message_id");
+    if (out.message_id == 0) out.message_id = field_i64(j, "real_id");
+    if (out.message_id == 0) return std::nullopt;   // 无有效消息 ID 无法去重/定位
+
+    out.user_id = field_i64(j, "user_id");
+    nlohmann::json sender = nlohmann::json::object();
+    const auto sender_it = j.find("sender");
+    if (sender_it != j.end() && sender_it->is_object()) sender = *sender_it;
+    if (out.user_id == 0) out.user_id = field_i64(sender, "user_id");
+
+    out.time = field_i64(j, "time");
+    out.message_seq = field_i64(j, "message_seq");
+    out.nickname = field_str(sender, "nickname");
+    out.card = field_str(sender, "card");
+    out.role = field_str(sender, "role");
+    out.title = field_str(sender, "title");
+
+    const auto msg_it = j.find("message");
+    if (msg_it != j.end()) {
+        out.content = summarize_segments_json(*msg_it);
+        if (out.content.empty()) {
+            out.content = (msg_it->is_array() && !msg_it->empty()) ? "[消息]" : "[空消息]";
+        }
+        out.segments_json = msg_it->dump();
+    } else {
+        out.content = field_str(j, "raw_message");
+        out.segments_json = "[]";
+    }
+    return out;
+}
+
+GroupMessage to_group_message(const IncomingMessage& msg) {
+    GroupMessage out;
+    out.group_id = msg.peer_id;
+    out.message_id = msg.message_id;
+    out.user_id = msg.sender_id;
+    out.time = msg.time;
+    out.message_seq = msg.message_seq;
+    out.nickname = msg.sender_nickname.empty() ? msg.sender_name : msg.sender_nickname;
+    out.card = msg.sender_card;
+    out.role = msg.sender_role;
+    out.content = format_segments(msg.segments);
+    if (out.content.empty()) out.content = "[消息]";
+    out.segments_json = serialize_segments_json(msg.segments);
+    return out;
 }
 
 std::vector<std::string> image_urls_of(const IncomingMessage& msg) {
@@ -180,6 +374,66 @@ std::vector<std::string> image_urls_of(const IncomingMessage& msg) {
         else if (!seg.file.empty()) refs.push_back(seg.file);    // 退化 file（走 get_image）
     }
     return refs;
+}
+
+std::string format_segments(const std::vector<MessageSegment>& segments) {
+    std::string out;
+    for (const auto& s : segments) {
+        switch (s.type) {
+            case SegmentType::kText:
+                out += s.text;
+                break;
+            case SegmentType::kAt:
+                if (s.target_id == 0) out += "[@全体成员]";
+                else out += "[@" + std::to_string(s.target_id) + "]";
+                break;
+            case SegmentType::kImage:
+                out += "[图片]";
+                break;
+            case SegmentType::kFace:
+                out += "[表情]";
+                break;
+            case SegmentType::kReply:
+            case SegmentType::kUnknown:
+                break;
+        }
+    }
+    return out;
+}
+
+std::string role_display_name(const std::string& role) {
+    if (role == "owner") return "群主";
+    if (role == "admin") return "管理员";
+    if (role == "member") return "普通成员";
+    return role;
+}
+
+std::string format_local_time(std::int64_t epoch_seconds) {
+    if (epoch_seconds <= 0) return "未知时间";
+    const std::time_t t = static_cast<std::time_t>(epoch_seconds);
+    std::tm tm_buf{};
+#ifdef _MSC_VER
+    localtime_s(&tm_buf, &t);
+#else
+    localtime_r(&t, &tm_buf);
+#endif
+    char buf[32] = {};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    return buf;
+}
+
+std::string format_group_message_line(const GroupMessage& msg) {
+    std::string name = msg.card.empty() ? msg.nickname : msg.card;
+    if (name.empty()) name = std::to_string(msg.user_id);
+    std::string label = name;
+    if (!msg.card.empty() && !msg.nickname.empty() && msg.nickname != msg.card) {
+        label += "（昵称:" + msg.nickname + "）";
+    }
+    label += "(QQ:" + std::to_string(msg.user_id);
+    const std::string role = role_display_name(msg.role);
+    if (!role.empty()) label += "，" + role;
+    label += ")";
+    return "[" + format_local_time(msg.time) + "] " + label + "：" + msg.content;
 }
 
 std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit) {

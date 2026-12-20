@@ -30,6 +30,15 @@ struct AppConfig {
     int heartbeat_timeout_ms = 45000;
     int max_history = 20;
     int group_context_limit = 50;   // 群聊 @ 时注入的最近消息条数
+    // 自适应等待：判定“没说完”后的静默续接时长，以及累计等待上限
+    int incomplete_wait_ms = 2000;
+    int incomplete_max_wait_ms = 6000;
+    // 提问者在 @ 之前的发言上下文条数与时间窗（秒）
+    int user_context_before_count = 10;
+    int user_context_before_seconds = 300;
+    // 群历史回填条数（0 表示不回填）
+    int group_history_backfill_count = 100;
+    std::string db_path;            // 群消息 SQLite 路径；空则使用 data_dir/qlume.db
     std::string persona_path = "config/persona.md";
     std::string data_dir = "data";
 };

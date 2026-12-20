@@ -1125,8 +1125,9 @@ private:
 > 已完成：表情包（`build_reply` 解析 `[face:id]` + 段数组发送）、图片多模态（`get_image` 下载
 > + base64 + `ChatMessage.image_urls`）、流式输出（`AiClient::chat_stream` SSE 接收）、
 > 联网搜索（`web_search_options`）、群聊引用回复（`reply` 段）、`[[noreply]]` 静默、
-> `[[split]]` 多气泡、群上下文注入（每群消息环形缓冲 + @ 时注入）。
-> 剩余：Function Calling、敏感词、SQLite、RAG、语音。
+> `[[split]]` 多气泡、群上下文注入（每群消息环形缓冲 + @ 时注入）、SQLite 群消息全量持久化
+> （`third_party/sqlite`，含 QQ/昵称/身份/时间与提问者前后发言上下文）。
+> 剩余：Function Calling、敏感词、RAG、语音。
 
 ---
 
@@ -1270,7 +1271,7 @@ DeepSeek 出错时也返回 HTTP 200 + 错误 JSON 体，先打印完整响应�
 | 5 触发 / 防抖 / Worker 池 / 分片 | 完成（含标点优先分片、每会话串行） |
 | 6 会话历史持久化 | 完成（短期滑窗 + LLM 滚动总结；长期结构化记忆 + LLM 巩固 + 检索） |
 | 7 稳定性 | 完成（自动重连、心跳看门狗、Ctrl+C 优雅退出） |
-| 8 进阶 | 部分完成：表情包、图片多模态、流式输出、联网搜索、群聊引用回复已落地；敏感词、Function Calling、SQLite、RAG、语音仍未做 |
+| 8 进阶 | 部分完成：表情包、图片多模态、流式输出、联网搜索、群聊引用回复、SQLite 群消息持久化已落地；敏感词、Function Calling、RAG、语音仍未做 |
 
 原 `main.cpp` 的 TODO 已落地：role 枚举、persona 人格、上下文记忆、分片改进、表情包、多模态、流式。
 阶段 8 剩余（敏感词、Function Calling、SQLite、RAG、语音）为可选项，按需推进。
