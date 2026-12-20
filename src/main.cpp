@@ -15,6 +15,7 @@
 #include "qlume/net/ai.hpp"
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/persona.hpp"
+#include "qlume/util/time_utils.hpp"
 
 // Ctrl+C 优雅退出：控制台信号处理只置标志，由主线程完成收尾
 std::atomic<bool> g_stop{false};

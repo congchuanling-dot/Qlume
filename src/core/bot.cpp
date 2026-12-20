@@ -1,7 +1,9 @@
 #include "qlume/core/bot.hpp"
 
 #include <algorithm>
-#include <cctype>
+
+#include "qlume/util/string_utils.hpp"
+#include "qlume/util/validation_utils.hpp"
 
 namespace qlume {
 
@@ -9,38 +11,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// 去掉首尾空白
-std::string trim_text(std::string_view text) {
-    std::size_t b = 0;
-    std::size_t e = text.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(text[b]))) ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(text[e - 1]))) --e;
-    return std::string(text.substr(b, e - b));
-}
-
-// 判断 text 是否以指定 UTF-8 字符串结尾
-bool ends_with(const std::string& text, const char* suffix) {
-    const std::string s(suffix);
-    return text.size() >= s.size() && text.compare(text.size() - s.size(), s.size(), s) == 0;
-}
-
-// 统计子串出现次数（用于判断括号/引号是否闭合）
-std::size_t count_substr(const std::string& text, const char* sub) {
-    const std::string needle(sub);
-    if (needle.empty()) return 0;
-    std::size_t n = 0;
-    std::size_t pos = 0;
-    while ((pos = text.find(needle, pos)) != std::string::npos) {
-        ++n;
-        pos += needle.size();
-    }
-    return n;
-}
-
 // 判断条目是否“没说完”：空文本且没有图片/引用需要继续等，
 // 文本按结尾标点、括号闭合与承接词规则判断
 bool entry_incomplete(const TriggerInfo& info) {
-    const std::string t = trim_text(info.text);
+    const std::string t = trim_whitespace(info.text);
     if (t.empty()) {
         const bool has_content = !info.image_urls.empty() || info.quoted_message_id != 0;
         return !has_content;
@@ -49,53 +23,6 @@ bool entry_incomplete(const TriggerInfo& info) {
 }
 
 }  // namespace
-
-bool is_likely_incomplete(std::string_view text) {
-    const std::string t = trim_text(text);
-    if (t.empty()) return true;
-
-    // 1) 括号/引号未闭合：常见于“（补充说明”“【重点”等没打完的输入
-    struct Pair {
-        const char* open;
-        const char* close;
-    };
-    static const Pair kPairs[] = {
-        {"(", ")"},
-        {"[", "]"},
-        {"{", "}"},
-        {"（", "）"},
-        {"【", "】"},
-        {"「", "」"},
-        {"『", "』"},
-        {"《", "》"},
-        {"“", "”"},
-    };
-    for (const auto& p : kPairs) {
-        if (count_substr(t, p.open) > count_substr(t, p.close)) return true;
-    }
-
-    // 2) 结尾是明显的未完标点（句号/问号/感叹号/省略号不算）
-    static const char* kIncompleteEndings[] = {
-        "，", ",", "、", "：", ":", "；", ";", "—", "——", "-", "…", "...",
-        "（", "(", "【", "[", "「", "『", "《", "“", "{",
-    };
-    for (const char* ending : kIncompleteEndings) {
-        if (ends_with(t, ending)) return true;
-    }
-
-    // 3) 结尾是承接词，通常后面还有话
-    static const char* kContinuationWords[] = {
-        "然后", "还有", "而且", "但是", "不过", "因为", "所以", "就是", "接着",
-        "另外", "以及", "或者", "比如", "例如", "如果", "虽然", "并且", "同时",
-        "顺便", "帮我", "麻烦", "请帮我", "再帮我", "想问", "我想问", "还有就是",
-        "另外就是", "或者说",
-    };
-    for (const char* word : kContinuationWords) {
-        if (ends_with(t, word)) return true;
-    }
-
-    return false;
-}
 
 bool BotEngine::should_reply(const IncomingMessage& msg) {
     if (msg.sender_id == msg.self_id) return false;   // 忽略自己发的，防死循环

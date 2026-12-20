@@ -1,0 +1,171 @@
+#include "qlume/util/http_utils.hpp"
+
+#include <iostream>
+
+#include "qlume/net/winhttp_util.hpp"
+#include "qlume/util/string_utils.hpp"
+
+namespace qlume {
+
+bool parse_ws_url(const std::string& url, UrlParts& out) {
+    const std::string prefix = "ws://";
+    if (url.rfind(prefix, 0) != 0) {
+        return false;   // 暂不支持 wss://
+    }
+    const std::string rest = url.substr(prefix.size());
+
+    const std::size_t slash = rest.find('/');
+    const std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+    const std::string path = (slash == std::string::npos) ? "/" : rest.substr(slash);
+
+    out.port = INTERNET_DEFAULT_HTTP_PORT;   // 保持原有默认端口 80
+    const std::size_t colon = hostport.rfind(':');
+    if (colon != std::string::npos) {
+        out.host = to_wide(hostport.substr(0, colon));
+        out.port = static_cast<INTERNET_PORT>(std::stoi(hostport.substr(colon + 1)));
+    } else {
+        out.host = to_wide(hostport);
+    }
+    out.path = to_wide(path);
+    return true;
+}
+
+bool parse_http_url(const std::string& url, UrlParts& out) {
+    URL_COMPONENTS comp;
+    ZeroMemory(&comp, sizeof(comp));
+    comp.dwStructSize = sizeof(comp);
+    comp.dwHostNameLength = static_cast<DWORD>(-1);
+    comp.dwUrlPathLength = static_cast<DWORD>(-1);
+    comp.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+    const std::wstring w = to_wide(url);
+    if (!WinHttpCrackUrl(w.c_str(), 0, 0, &comp)) return false;
+    out.host.assign(comp.lpszHostName, comp.dwHostNameLength);
+    out.path.assign(comp.lpszUrlPath, comp.dwUrlPathLength);
+    if (comp.lpszExtraInfo != nullptr && comp.dwExtraInfoLength > 0) {
+        out.path.append(comp.lpszExtraInfo, comp.dwExtraInfoLength);
+    }
+    out.port = comp.nPort;
+    if (out.port == 0) {
+        out.port = (comp.nScheme == INTERNET_SCHEME_HTTPS) ? INTERNET_DEFAULT_HTTPS_PORT
+                                                           : INTERNET_DEFAULT_HTTP_PORT;
+    }
+    return true;
+}
+
+bool parse_url(const std::wstring& url, UrlParts& out) {
+    URL_COMPONENTS comp;
+    ZeroMemory(&comp, sizeof(comp));
+    comp.dwStructSize = sizeof(comp);
+    comp.dwHostNameLength = static_cast<DWORD>(-1);
+    comp.dwUrlPathLength = static_cast<DWORD>(-1);
+    comp.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &comp)) {
+        return false;
+    }
+    out.host.assign(comp.lpszHostName, comp.dwHostNameLength);
+    out.path.assign(comp.lpszUrlPath, comp.dwUrlPathLength);
+    if (comp.lpszExtraInfo != nullptr && comp.dwExtraInfoLength > 0) {
+        out.path.append(comp.lpszExtraInfo, comp.dwExtraInfoLength);
+    }
+    out.port = comp.nPort;
+    if (out.port == 0) {
+        out.port = INTERNET_DEFAULT_HTTPS_PORT;
+    }
+    return true;
+}
+
+std::optional<std::string> http_get_bytes(const std::string& url) {
+    UrlParts parts;
+    if (!parse_http_url(url, parts)) return std::nullopt;
+    const bool is_https = (url.rfind("https://", 0) == 0);
+
+    WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return std::nullopt;
+
+    // 启用 TLS 1.1/1.2（腾讯 CDN 可能要求）
+    const DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
+                            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS,
+                     const_cast<DWORD*>(&protocols), sizeof(protocols));
+
+    WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
+    if (!connect) return std::nullopt;
+    WinHandle request(WinHttpOpenRequest(connect.get(), L"GET", parts.path.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         is_https ? WINHTTP_FLAG_SECURE : 0));
+    if (!request) return std::nullopt;
+
+    // 忽略证书链错误（腾讯多媒体 CDN 证书链 WinHttp 可能不信任）
+    const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                            SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS,
+                     const_cast<DWORD*>(&sec_flags), sizeof(sec_flags));
+
+    // 腾讯等下载地址需要 User-Agent
+    WinHttpAddRequestHeaders(request.get(), L"User-Agent: qlume/0.1\r\n",
+                             static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
+
+    BOOL ok = WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = WinHttpReceiveResponse(request.get(), nullptr);
+    if (!ok) {
+        std::cerr << "[image] 请求失败 err=" << GetLastError() << "\n";
+        return std::nullopt;
+    }
+
+    std::string out;
+    char buf[8192];
+    DWORD bytes_read = 0;
+    while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+        out.append(buf, bytes_read);
+    }
+    if (out.empty()) return std::nullopt;
+    return out;
+}
+
+std::optional<std::string> http_post_json(const std::string& url, const std::string& body,
+                                          const std::string& token) {
+    UrlParts parts;
+    if (!parse_http_url(url, parts)) return std::nullopt;
+    const bool is_https = (url.rfind("https://", 0) == 0);
+
+    WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return std::nullopt;
+    WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
+    if (!connect) return std::nullopt;
+    WinHandle request(WinHttpOpenRequest(connect.get(), L"POST", parts.path.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         is_https ? WINHTTP_FLAG_SECURE : 0));
+    if (!request) return std::nullopt;
+
+    std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n";
+    if (!token.empty()) headers += L"Authorization: Bearer " + to_wide(token) + L"\r\n";
+
+    BOOL ok = WinHttpAddRequestHeaders(request.get(), headers.c_str(), static_cast<DWORD>(-1L),
+                                       WINHTTP_ADDREQ_FLAG_ADD);
+    if (ok) {
+        ok = WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                const_cast<char*>(body.c_str()),
+                                static_cast<DWORD>(body.size()),
+                                static_cast<DWORD>(body.size()), 0);
+    }
+    if (ok) ok = WinHttpReceiveResponse(request.get(), nullptr);
+
+    std::string out;
+    if (ok) {
+        char buf[4096];
+        DWORD bytes_read = 0;
+        while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+            out.append(buf, bytes_read);
+        }
+    }
+    if (!ok || out.empty()) return std::nullopt;
+    return out;
+}
+
+}  // namespace qlume

@@ -1,7 +1,6 @@
 #include "qlume/persona.hpp"
 
-#include <fstream>
-#include <sstream>
+#include "qlume/util/file_utils.hpp"
 
 namespace qlume {
 
@@ -16,13 +15,10 @@ void Persona::reload(const std::string& path) {
     const auto t = std::filesystem::last_write_time(path, ec);
     if (ec) return;   // 文件不存在，保留默认
     if (t == mtime_) return;
-    std::ifstream in(path);
-    if (!in) return;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string s = ss.str();
-    if (!s.empty()) {
-        text_ = s;
+    const auto content = read_file_text(path);
+    if (!content) return;   // 读不到文件，保留默认
+    if (!content->empty()) {
+        text_ = *content;
         mtime_ = t;
     }
 }

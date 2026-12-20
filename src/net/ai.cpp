@@ -6,64 +6,39 @@
 #include <nlohmann/json.hpp>
 
 #include "qlume/net/winhttp_util.hpp"
+#include "qlume/util/http_utils.hpp"
+#include "qlume/util/json_keys.hpp"
+#include "qlume/util/string_utils.hpp"
 
 namespace qlume {
 
 namespace {
 
-struct UrlParts {
-    std::wstring host;
-    INTERNET_PORT port = 0;
-    std::wstring path;
-};
-
-// 用 WinHttpCrackUrl 解析完整 URL
-bool parse_url(const std::wstring& url, UrlParts& out) {
-    URL_COMPONENTS comp;
-    ZeroMemory(&comp, sizeof(comp));
-    comp.dwStructSize = sizeof(comp);
-    comp.dwHostNameLength = static_cast<DWORD>(-1);
-    comp.dwUrlPathLength = static_cast<DWORD>(-1);
-    comp.dwExtraInfoLength = static_cast<DWORD>(-1);
-
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &comp)) {
-        return false;
-    }
-    out.host.assign(comp.lpszHostName, comp.dwHostNameLength);
-    out.path.assign(comp.lpszUrlPath, comp.dwUrlPathLength);
-    if (comp.lpszExtraInfo != nullptr && comp.dwExtraInfoLength > 0) {
-        out.path.append(comp.lpszExtraInfo, comp.dwExtraInfoLength);
-    }
-    out.port = comp.nPort;
-    if (out.port == 0) {
-        out.port = INTERNET_DEFAULT_HTTPS_PORT;
-    }
-    return true;
-}
-
 // 组装请求体 JSON（stream 为 true 时走 SSE 流式）
 std::string build_payload(const std::string& model, const std::vector<ChatMessage>& messages,
                           bool stream, bool web_search) {
     nlohmann::json body;
-    body["model"] = model;
-    if (stream) body["stream"] = true;
-    if (web_search) body["web_search_options"] = nlohmann::json::object();
+    body[ai_keys::kModel] = model;
+    if (stream) body[ai_keys::kStream] = true;
+    if (web_search) body[ai_keys::kWebSearchOptions] = nlohmann::json::object();
     for (const auto& m : messages) {
         nlohmann::json entry;
-        entry["role"] = role_to_string(m.role);
+        entry[ai_keys::kRole] = role_to_string(m.role);
         if (m.image_urls.empty()) {
-            entry["content"] = m.content;
+            entry[ai_keys::kContent] = m.content;
         } else {
             nlohmann::json content = nlohmann::json::array();
             if (!m.content.empty()) {
-                content.push_back({{"type", "text"}, {"text", m.content}});
+                content.push_back({{ai_keys::kType, "text"},
+                                   {ai_keys::kText, m.content}});
             }
             for (const auto& u : m.image_urls) {
-                content.push_back({{"type", "image_url"}, {"image_url", {{"url", u}}}});
+                content.push_back({{ai_keys::kType, "image_url"},
+                                   {ai_keys::kImageUrl, {{ai_keys::kUrl, u}}}});
             }
-            entry["content"] = std::move(content);
+            entry[ai_keys::kContent] = std::move(content);
         }
-        body["messages"].push_back(std::move(entry));
+        body[ai_keys::kMessages].push_back(std::move(entry));
     }
     return body.dump();
 }
@@ -84,10 +59,11 @@ void handle_sse_event(const std::string& event, std::string& full,
         if (data == "[DONE]") continue;
         try {
             const auto j = nlohmann::json::parse(data);
-            const auto& choices = j.value("choices", nlohmann::json::array());
+            const auto& choices = j.value(ai_keys::kChoices, nlohmann::json::array());
             if (!choices.empty()) {
-                const auto content =
-                    choices[0].value("delta", nlohmann::json::object()).value("content", "");
+                const auto content = choices[0]
+                                         .value(ai_keys::kDelta, nlohmann::json::object())
+                                         .value(ai_keys::kContent, "");
                 if (!content.empty()) {
                     full += content;
                     if (on_delta) on_delta(content);
@@ -155,7 +131,11 @@ std::optional<std::string> AiClient::chat(const std::vector<ChatMessage>& messag
 
     try {
         const auto j = nlohmann::json::parse(response);
-        return j.at("choices").at(0).at("message").at("content").get<std::string>();
+        return j.at(ai_keys::kChoices)
+            .at(0)
+            .at(ai_keys::kMessage)
+            .at(ai_keys::kContent)
+            .get<std::string>();
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;
     }

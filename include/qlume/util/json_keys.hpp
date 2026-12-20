@@ -1,0 +1,112 @@
+#pragma once
+
+// JSON 字段名统一常量：避免手写字符串拼错后静默返回默认值。
+// 仅用于 JSON key 位置；字段取值（如 "group"/"text"）仍按语义保留字面量。
+
+namespace qlume {
+
+// OneBot v11 协议字段
+namespace onebot_keys {
+inline constexpr char kAction[] = "action";
+inline constexpr char kParams[] = "params";
+inline constexpr char kStatus[] = "status";
+inline constexpr char kData[] = "data";
+
+inline constexpr char kPostType[] = "post_type";
+inline constexpr char kMessageType[] = "message_type";
+inline constexpr char kGroupId[] = "group_id";
+inline constexpr char kUserId[] = "user_id";
+inline constexpr char kSelfId[] = "self_id";
+inline constexpr char kMessageId[] = "message_id";
+inline constexpr char kRealId[] = "real_id";
+inline constexpr char kTime[] = "time";
+inline constexpr char kMessageSeq[] = "message_seq";
+inline constexpr char kGroupName[] = "group_name";
+inline constexpr char kSender[] = "sender";
+inline constexpr char kNickname[] = "nickname";
+inline constexpr char kCard[] = "card";
+inline constexpr char kRole[] = "role";
+inline constexpr char kTitle[] = "title";
+inline constexpr char kMessage[] = "message";
+inline constexpr char kRawMessage[] = "raw_message";
+inline constexpr char kMessages[] = "messages";
+inline constexpr char kCount[] = "count";
+inline constexpr char kReverseOrder[] = "reverse_order";
+
+inline constexpr char kType[] = "type";
+inline constexpr char kSegmentData[] = "data";
+inline constexpr char kText[] = "text";
+inline constexpr char kQq[] = "qq";
+inline constexpr char kName[] = "name";
+inline constexpr char kUrl[] = "url";
+inline constexpr char kFile[] = "file";
+inline constexpr char kId[] = "id";
+}  // namespace onebot_keys
+
+// 大模型 OpenAI 兼容接口字段
+namespace ai_keys {
+inline constexpr char kModel[] = "model";
+inline constexpr char kStream[] = "stream";
+inline constexpr char kWebSearchOptions[] = "web_search_options";
+inline constexpr char kMessages[] = "messages";
+inline constexpr char kRole[] = "role";
+inline constexpr char kContent[] = "content";
+inline constexpr char kType[] = "type";
+inline constexpr char kText[] = "text";
+inline constexpr char kImageUrl[] = "image_url";
+inline constexpr char kUrl[] = "url";
+inline constexpr char kChoices[] = "choices";
+inline constexpr char kDelta[] = "delta";
+inline constexpr char kMessage[] = "message";
+}  // namespace ai_keys
+
+// 记忆持久化（sessions.json / memory.json）字段
+namespace memory_keys {
+inline constexpr char kSummary[] = "summary";
+inline constexpr char kHistory[] = "history";
+inline constexpr char kRole[] = "role";
+inline constexpr char kContent[] = "content";
+inline constexpr char kId[] = "id";
+inline constexpr char kCategory[] = "category";
+inline constexpr char kKeywords[] = "keywords";
+inline constexpr char kImportance[] = "importance";
+inline constexpr char kHitCount[] = "hit_count";
+inline constexpr char kCreatedAt[] = "created_at";
+inline constexpr char kUpdatedAt[] = "updated_at";
+inline constexpr char kLastAccessedAt[] = "last_accessed_at";
+// 长期记忆巩固（LLM 输出 JSON）字段
+inline constexpr char kAdd[] = "add";
+inline constexpr char kUpdate[] = "update";
+inline constexpr char kDelete[] = "delete";
+}  // namespace memory_keys
+
+// 配置（config.json）字段
+namespace config_keys {
+inline constexpr char kOnebot[] = "onebot";
+inline constexpr char kWsUrl[] = "ws_url";
+inline constexpr char kAccessToken[] = "access_token";
+inline constexpr char kHttpUrl[] = "http_url";
+inline constexpr char kHttpAccessToken[] = "http_access_token";
+inline constexpr char kAi[] = "ai";
+inline constexpr char kApiBase[] = "api_base";
+inline constexpr char kApiKeyEnv[] = "api_key_env";
+inline constexpr char kModel[] = "model";
+inline constexpr char kEnableWebSearch[] = "enable_web_search";
+inline constexpr char kDebounceMs[] = "debounce_ms";
+inline constexpr char kDebounceMaxMs[] = "debounce_max_ms";
+inline constexpr char kSplitChars[] = "split_chars";
+inline constexpr char kWorkerThreads[] = "worker_threads";
+inline constexpr char kHeartbeatTimeoutMs[] = "heartbeat_timeout_ms";
+inline constexpr char kMaxHistory[] = "max_history";
+inline constexpr char kGroupContextLimit[] = "group_context_limit";
+inline constexpr char kIncompleteWaitMs[] = "incomplete_wait_ms";
+inline constexpr char kIncompleteMaxWaitMs[] = "incomplete_max_wait_ms";
+inline constexpr char kUserContextBeforeCount[] = "user_context_before_count";
+inline constexpr char kUserContextBeforeSeconds[] = "user_context_before_seconds";
+inline constexpr char kGroupHistoryBackfillCount[] = "group_history_backfill_count";
+inline constexpr char kDbPath[] = "db_path";
+inline constexpr char kPersonaPath[] = "persona_path";
+inline constexpr char kDataDir[] = "data_dir";
+}  // namespace config_keys
+
+}  // namespace qlume

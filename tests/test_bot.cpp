@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "qlume/core/bot.hpp"
+#include "qlume/util/validation_utils.hpp"
 
 int main() {
     using qlume::IncomingMessage;

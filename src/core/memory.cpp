@@ -1,13 +1,15 @@
 #include "qlume/core/memory.hpp"
 
 #include <algorithm>
-#include <cstdio>
-#include <ctime>
-#include <filesystem>
 #include <fstream>
 #include <optional>
 
 #include <nlohmann/json.hpp>
+
+#include "qlume/util/file_utils.hpp"
+#include "qlume/util/json_keys.hpp"
+#include "qlume/util/json_utils.hpp"
+#include "qlume/util/time_utils.hpp"
 
 namespace qlume {
 
@@ -16,33 +18,6 @@ namespace {
 std::string session_key_str(const SessionKey& key) {
     const std::string prefix = (key.type == MessageType::kPrivate) ? "private:" : "group:";
     return prefix + std::to_string(key.peer_id);
-}
-
-std::int64_t now_epoch() {
-    return static_cast<std::int64_t>(std::time(nullptr));
-}
-
-void ensure_dir(const std::string& path) {
-    std::error_code ec;
-    std::filesystem::create_directories(path, ec);
-}
-
-// 原子写：先写临时文件再 rename，避免写一半崩溃留下坏文件
-void atomic_write(const std::string& path, const std::string& content) {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary);
-        out << content;
-    }
-    std::rename(tmp.c_str(), path.c_str());
-}
-
-// 从 LLM 输出中剥离可能的 ```json 围栏，取出 {} 部分
-std::string extract_json(const std::string& s) {
-    const auto a = s.find('{');
-    const auto b = s.rfind('}');
-    if (a == std::string::npos || b == std::string::npos || b < a) return {};
-    return s.substr(a, b - a + 1);
 }
 
 // 把被挤出滑窗的旧对话压缩成滚动摘要
@@ -87,28 +62,28 @@ std::optional<Consolidation> consolidate(AiClient& ai,
     const auto raw = ai.chat(msgs);
     if (!raw) return std::nullopt;
 
-    const std::string json_text = extract_json(*raw);
+    const std::string json_text = extract_json_object(*raw);
     if (json_text.empty()) return std::nullopt;
 
     try {
         const auto j = nlohmann::json::parse(json_text);
         Consolidation out;
-        for (const auto& item : j.value("add", nlohmann::json::array())) {
+        for (const auto& item : j.value(memory_keys::kAdd, nlohmann::json::array())) {
             MemoryFact f;
-            f.category = item.value("category", "other");
-            f.content = item.value("content", "");
-            f.importance = item.value("importance", 0.5);
-            for (const auto& kw : item.value("keywords", nlohmann::json::array())) {
+            f.category = item.value(memory_keys::kCategory, "other");
+            f.content = item.value(memory_keys::kContent, "");
+            f.importance = item.value(memory_keys::kImportance, 0.5);
+            for (const auto& kw : item.value(memory_keys::kKeywords, nlohmann::json::array())) {
                 if (kw.is_string()) f.keywords.push_back(kw.get<std::string>());
             }
             if (!f.content.empty()) out.add.push_back(std::move(f));
         }
-        for (const auto& item : j.value("update", nlohmann::json::array())) {
-            const std::int64_t id = item.value("id", std::int64_t{0});
-            const std::string content = item.value("content", "");
+        for (const auto& item : j.value(memory_keys::kUpdate, nlohmann::json::array())) {
+            const std::int64_t id = item.value(memory_keys::kId, std::int64_t{0});
+            const std::string content = item.value(memory_keys::kContent, "");
             if (id > 0 && !content.empty()) out.update.emplace_back(id, content);
         }
-        for (const auto& id : j.value("delete", nlohmann::json::array())) {
+        for (const auto& id : j.value(memory_keys::kDelete, nlohmann::json::array())) {
             if (id.is_number_integer()) out.remove.push_back(id.get<std::int64_t>());
         }
         return out;
@@ -121,7 +96,7 @@ std::optional<Consolidation> consolidate(AiClient& ai,
 
 MemoryManager::MemoryManager(std::string data_dir, int max_history)
     : data_dir_(std::move(data_dir)), max_history_(max_history < 1 ? 20 : max_history) {
-    ensure_dir(data_dir_);
+    ensure_directory(data_dir_);
     load();
 }
 
@@ -179,7 +154,7 @@ std::vector<MemoryFact> MemoryManager::retrieve(std::int64_t user_id, const std:
     auto& list = facts_[user_id];
     if (list.empty()) return {};
 
-    const std::int64_t now = now_epoch();
+    const std::int64_t now = now_epoch_seconds();
     std::vector<std::pair<double, std::size_t>> scored;
     scored.reserve(list.size());
     for (std::size_t i = 0; i < list.size(); ++i) {
@@ -212,7 +187,7 @@ std::vector<MemoryFact> MemoryManager::retrieve(std::int64_t user_id, const std:
 void MemoryManager::add_fact(std::int64_t user_id, MemoryFact fact) {
     std::lock_guard<std::mutex> lock(mutex_);
     fact.id = next_fact_id_++;
-    const std::int64_t now = now_epoch();
+    const std::int64_t now = now_epoch_seconds();
     fact.created_at = now;
     fact.updated_at = now;
     fact.last_accessed_at = 0;
@@ -227,7 +202,7 @@ void MemoryManager::update_fact(std::int64_t user_id, std::int64_t id, const std
     for (auto& f : it->second) {
         if (f.id == id) {
             f.content = content;
-            f.updated_at = now_epoch();
+            f.updated_at = now_epoch_seconds();
             return;
         }
     }
@@ -267,10 +242,10 @@ void MemoryManager::load() {
                         continue;
                     }
                     SessionMemory sm;
-                    sm.summary = it.value().value("summary", "");
-                    for (const auto& m : it.value().value("history", nlohmann::json::array())) {
-                        sm.history.push_back({role_from_string(m.value("role", "user")),
-                                              m.value("content", "")});
+                    sm.summary = it.value().value(memory_keys::kSummary, "");
+                    for (const auto& m : it.value().value(memory_keys::kHistory, nlohmann::json::array())) {
+                        sm.history.push_back({role_from_string(m.value(memory_keys::kRole, "user")),
+                                              m.value(memory_keys::kContent, "")});
                     }
                     sessions_[key] = std::move(sm);
                 }
@@ -290,15 +265,15 @@ void MemoryManager::load() {
                     std::vector<MemoryFact> list;
                     for (const auto& f : it.value()) {
                         MemoryFact fact;
-                        fact.id = f.value("id", std::int64_t{0});
-                        fact.category = f.value("category", "");
-                        fact.content = f.value("content", "");
-                        fact.keywords = f.value("keywords", std::vector<std::string>{});
-                        fact.importance = f.value("importance", 0.5);
-                        fact.hit_count = f.value("hit_count", 0);
-                        fact.created_at = f.value("created_at", std::int64_t{0});
-                        fact.updated_at = f.value("updated_at", std::int64_t{0});
-                        fact.last_accessed_at = f.value("last_accessed_at", std::int64_t{0});
+                        fact.id = f.value(memory_keys::kId, std::int64_t{0});
+                        fact.category = f.value(memory_keys::kCategory, "");
+                        fact.content = f.value(memory_keys::kContent, "");
+                        fact.keywords = f.value(memory_keys::kKeywords, std::vector<std::string>{});
+                        fact.importance = f.value(memory_keys::kImportance, 0.5);
+                        fact.hit_count = f.value(memory_keys::kHitCount, 0);
+                        fact.created_at = f.value(memory_keys::kCreatedAt, std::int64_t{0});
+                        fact.updated_at = f.value(memory_keys::kUpdatedAt, std::int64_t{0});
+                        fact.last_accessed_at = f.value(memory_keys::kLastAccessedAt, std::int64_t{0});
                         next_fact_id_ = std::max(next_fact_id_, fact.id + 1);
                         list.push_back(std::move(fact));
                     }
@@ -313,20 +288,20 @@ void MemoryManager::load() {
 
 void MemoryManager::save() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ensure_dir(data_dir_);
+    ensure_directory(data_dir_);
 
     {
         nlohmann::json j = nlohmann::json::object();
         for (const auto& kv : sessions_) {
             nlohmann::json entry;
-            entry["summary"] = kv.second.summary;
+            entry[memory_keys::kSummary] = kv.second.summary;
             for (const auto& m : kv.second.history) {
-                entry["history"].push_back({{"role", role_to_string(m.role)},
-                                            {"content", m.content}});
+                entry[memory_keys::kHistory].push_back({{memory_keys::kRole, role_to_string(m.role)},
+                                            {memory_keys::kContent, m.content}});
             }
             j[session_key_str(kv.first)] = std::move(entry);
         }
-        atomic_write(data_dir_ + "/sessions.json", j.dump(2));
+        atomic_write_file(data_dir_ + "/sessions.json", j.dump(2));
     }
 
     {
@@ -334,19 +309,19 @@ void MemoryManager::save() const {
         for (const auto& kv : facts_) {
             nlohmann::json arr = nlohmann::json::array();
             for (const auto& f : kv.second) {
-                arr.push_back({{"id", f.id},
-                               {"category", f.category},
-                               {"content", f.content},
-                               {"keywords", f.keywords},
-                               {"importance", f.importance},
-                               {"hit_count", f.hit_count},
-                               {"created_at", f.created_at},
-                               {"updated_at", f.updated_at},
-                               {"last_accessed_at", f.last_accessed_at}});
+                arr.push_back({{memory_keys::kId, f.id},
+                               {memory_keys::kCategory, f.category},
+                               {memory_keys::kContent, f.content},
+                               {memory_keys::kKeywords, f.keywords},
+                               {memory_keys::kImportance, f.importance},
+                               {memory_keys::kHitCount, f.hit_count},
+                               {memory_keys::kCreatedAt, f.created_at},
+                               {memory_keys::kUpdatedAt, f.updated_at},
+                               {memory_keys::kLastAccessedAt, f.last_accessed_at}});
             }
             j[std::to_string(kv.first)] = std::move(arr);
         }
-        atomic_write(data_dir_ + "/memory.json", j.dump(2));
+        atomic_write_file(data_dir_ + "/memory.json", j.dump(2));
     }
 }
 

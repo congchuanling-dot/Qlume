@@ -33,10 +33,12 @@ OnebotClient（WS 收事件，WinHTTP）
    │ 回调原始 JSON 字符串
    ▼
 parse_message_event → IncomingMessage（含消息段）
+   │
+   ├─ 群消息 → GroupStore.append（SQLite data/qlume.db 全量持久化）
    ▼
-BotEngine（触发判定 → 防抖合并 → 投递 Worker 池）
+BotEngine（触发判定 → 自适应续接等待 → 投递 Worker 池）
    ▼
-Worker 线程：MemoryManager.build_prompt + AiClient.chat
+Worker 线程：GroupStore 查询上下文 + 下载引用图片 + MemoryManager.build_prompt + AiClient.chat_stream
    ▼
 BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 ```
@@ -51,9 +53,10 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | bot | `core/bot.hpp/.cpp` | 触发/防抖/自适应续接等待/Worker 池/分片 | onebot |
 | group_store | `core/group_store.hpp/.cpp` | 群消息 SQLite 仓库（全量持久化、历史回填、按人前后查询） | onebot, sqlite3 |
 | memory | `core/memory.hpp/.cpp` | 短期滑窗 + 长期记忆 + LLM 编排 | bot, ai |
-| ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS） | winhttp_util |
-| onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳） | winhttp_util |
-| winhttp_util | `net/winhttp_util.hpp` | WinHTTP RAII 句柄 + UTF-8 转换 | 无 |
+| ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS） | winhttp_util, util |
+| onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳） | winhttp_util, util |
+| winhttp_util | `net/winhttp_util.hpp` | WinHTTP RAII 句柄 | 无 |
+| util | `util/*.hpp/.cpp` | 通用工具包：字符串/编码、JSON（含字段名常量）、时间、文件、HTTP/URL、文本校验 | nlohmann/json, WinHTTP |
 
 依赖规则：**core 不依赖 net 的具体实现细节**；`memory` 通过 `AiClient` 声明使用网络，
 网络实现集中在 `net/`。新增模块必须明确其所属层（core / net / 顶层）并在此登记。
@@ -62,9 +65,9 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 
 | 线程 | 职责 | 硬性约束 |
 |---|---|---|
-| WS 接收线程 | 收事件 → 解析 → `bot.on_message` | **禁止做网络调用**，只写防抖缓冲 |
-| 调度线程 | 用到期时间判断防抖会话，投递 Worker | 持锁时**禁止调用外部代码** |
-| Worker 池（默认 2 线程） | 执行阻塞的 `ai.chat` + 记忆处理 | 同一会话串行（`busy_` 集合保证） |
+| WS 接收线程 | 收事件 → 解析 → 群消息写 SQLite → `bot.on_message` | **禁止做网络调用**，只做本地入库与写防抖缓冲 |
+| 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
+| Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（`busy_` 集合保证） |
 | 发送 | 任意线程调 `send_*_msg` | `send_raw` 内部已加锁 |
 
 ---
@@ -85,6 +88,8 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 - 用 `nullptr`、`enum class`、`constexpr`、`using`；**不用** `NULL`、裸 `enum`、`#define` 常量、`typedef`。
 - 头文件统一 `#pragma once`；普通函数定义放 `.cpp`，头文件只放声明/模板/inline。
 - 代码与注释统一中文（用户要求），源码 UTF-8 无 BOM。
+- **JSON 字段名统一使用 `util/json_keys.hpp` 中的常量**（`onebot_keys` / `ai_keys` / `memory_keys` / `config_keys`），禁止在业务代码中手写 JSON key 字符串；字段值（如 `"group"`、`"text"`）保留字面量。
+- **通用工具函数统一放入 `util` 工具包**，不要散落在业务模块的匿名命名空间里重复实现。
 
 核心规则：**RAII**（不手写 `new`/`delete`）、**const 正确性**（不修改的成员函数加 `const`，
 大对象传 `const&`，只读字符串用 `string_view`）、**失败用 `std::optional`**（不用异常做控制流）。
@@ -100,9 +105,9 @@ Qlume/
 │  ├─ config.example.json    # 配置模板（新增配置项必须同步这里）
 │  ├─ persona.md             # 人格提示词（可热加载）
 │  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
-├─ include/qlume/            # 头文件，按 core / net / 顶层分层
-├─ src/                      # 实现，与头文件一一对应
-├─ tests/                    # test_*.cpp，一个模块一个（含 test_group_store.cpp）
+├─ include/qlume/            # 头文件，按 core / net / util / 顶层分层
+├─ src/                      # 实现，与头文件一一对应（util/ 为通用工具包）
+├─ tests/                    # test_*.cpp，一个模块一个（含 test_group_store.cpp / test_util.cpp）
 ├─ third_party/              # nlohmann/json.hpp + sqlite/sqlite3.c/.h（勿改动）
 └─ build/ data/              # 构建产物 / 运行时数据（勿提交，群消息库 data/qlume.db）
 ```
@@ -110,6 +115,18 @@ Qlume/
 - **一个头文件配一个实现文件，文件名一致**；禁止零散小文件，同类功能合并到同一文件。
 - 新增 `.cpp` 必须同时：① 加入 `CMakeLists.txt` 对应 target；② 若被测试模块间接依赖，补链接关系。
 - `data/`、`config/config.json`、`*.exe/obj/pdb/ilk`、`build/` 已在 `.gitignore`，不得解除。
+
+通用工具包 `util/` 按功能分类（编译为 `qlume_util` 静态库，业务与测试统一链接它）：
+
+| 分类文件 | 职责 |
+|---|---|
+| `util/string_utils.hpp/.cpp` | 字符串裁剪/大小写/前后缀/子串计数、按 UTF-8 边界分片、UTF-8↔宽字符、base64 |
+| `util/json_keys.hpp` | 协议/配置 JSON 字段名常量（`onebot_keys` / `ai_keys` / `memory_keys` / `config_keys`） |
+| `util/json_utils.hpp/.cpp` | JSON 安全取整/取字符串、从文本提取 JSON 对象 |
+| `util/time_utils.hpp/.cpp` | Unix 秒、单调毫秒、本地时间格式化 |
+| `util/file_utils.hpp/.cpp` | 目录创建、原子写文件、整文件读取 |
+| `util/http_utils.hpp/.cpp` | URL 解析（ws/http/https）、WinHTTP GET/POST JSON |
+| `util/validation_utils.hpp/.cpp` | 文本完整度校验（是否没说完） |
 
 ### 2.3 构建与测试（唯一可执行方式）
 
@@ -123,11 +140,12 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\C
 cmake --preset win64
 cmake --build --preset win64
 
-# 四个测试，全部 exit 0 才算通过
+# 五个测试，全部 exit 0 才算通过
 .\build\test_onebot.exe
 .\build\test_bot.exe
 .\build\test_memory.exe
 .\build\test_group_store.exe
+.\build\test_util.exe
 ```
 
 - **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。
@@ -202,7 +220,7 @@ cmake --build --preset win64
 7. **阶段 8 剩余项**：敏感词校验、Function Calling、RAG、语音——做之前先与用户确认优先级，不要擅自开工。（已实现：表情包、图片多模态、流式输出、联网搜索、群聊引用回复、`[[noreply]]`/`[[split]]`、群上下文注入、SQLite 群消息全量持久化与提问者前后发言上下文）
 8. **改 `CMakeLists.txt` 后必须重新 `cmake --preset win64`** 再构建，直接 `--build` 可能沿用旧生成文件。
 9. **不写死密钥**：API key 一律走环境变量；新增任何密钥类配置只能进 `config.example.json` 占位，不写真实值。
-10. **测试可重复**：测试若产生临时文件（如 `test_memory` 的 `data/`），必须在用例开头清理、结尾移除，避免二次运行失败。
+10. **测试可重复**：测试若产生临时文件（如 `test_memory`、`test_group_store`、`test_util` 在 `build/.test_*` 下的临时目录），必须在用例开头清理、结尾移除，避免二次运行失败。
 
 ---
 

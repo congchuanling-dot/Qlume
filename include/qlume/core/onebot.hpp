@@ -77,9 +77,6 @@ std::string format_segments(const std::vector<MessageSegment>& segments);
 // 群身份中文名：owner→群主，admin→管理员，member→普通成员
 std::string role_display_name(const std::string& role);
 
-// Unix 秒转本地时间字符串 YYYY-MM-DD HH:MM:SS
-std::string format_local_time(std::int64_t epoch_seconds);
-
 // 格式化为上下文行：[时间] 名称(QQ:xxx，身份)：内容
 std::string format_group_message_line(const GroupMessage& msg);
 

@@ -21,6 +21,21 @@ else()
     target_compile_options(qlume_sqlite PRIVATE -w)
 endif()
 
+# 通用工具包：字符串/编码、JSON、时间、文件、HTTP/URL、文本校验
+add_library(qlume_util STATIC
+    src/util/string_utils.cpp
+    src/util/json_utils.cpp
+    src/util/time_utils.cpp
+    src/util/file_utils.cpp
+    src/util/http_utils.cpp
+    src/util/validation_utils.cpp
+)
+target_include_directories(qlume_util PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(qlume_util PUBLIC winhttp)
+
 # 网络使用 Windows 原生 WinHTTP（winhttp.lib），无需第三方网络库
 add_executable(qlume
     src/main.cpp
@@ -57,16 +72,23 @@ add_executable(test_group_store
     src/core/onebot.cpp
 )
 
-foreach(target qlume test_onebot test_bot test_memory test_group_store)
+add_executable(test_util
+    tests/test_util.cpp
+)
+
+foreach(target qlume test_onebot test_bot test_memory test_group_store test_util)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 endforeach()
 
-target_link_libraries(qlume PRIVATE winhttp qlume_sqlite)
-target_link_libraries(test_memory PRIVATE winhttp)
-target_link_libraries(test_group_store PRIVATE qlume_sqlite)
+target_link_libraries(qlume PRIVATE winhttp qlume_sqlite qlume_util)
+target_link_libraries(test_onebot PRIVATE qlume_util)
+target_link_libraries(test_bot PRIVATE qlume_util)
+target_link_libraries(test_memory PRIVATE winhttp qlume_util)
+target_link_libraries(test_group_store PRIVATE qlume_sqlite qlume_util)
+target_link_libraries(test_util PRIVATE qlume_util)
 
 # 语言服务默认从源文件目录向上找 compile_commands.json，复制一份到项目根目录
 add_custom_target(compile_commands ALL
@@ -78,11 +100,11 @@ add_custom_target(compile_commands ALL
 
 if(MSVC)
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
-    foreach(target qlume test_onebot test_bot test_memory test_group_store)
+    foreach(target qlume qlume_util test_onebot test_bot test_memory test_group_store test_util)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
     endforeach()
 else()
-    foreach(target qlume test_onebot test_bot test_memory test_group_store)
+    foreach(target qlume qlume_util test_onebot test_bot test_memory test_group_store test_util)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()

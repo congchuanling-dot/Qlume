@@ -1,58 +1,48 @@
 #include "qlume/config.hpp"
 
-#include <fstream>
-#include <sstream>
-
 #include <nlohmann/json.hpp>
+
+#include "qlume/util/file_utils.hpp"
+#include "qlume/util/json_keys.hpp"
 
 namespace qlume {
 
-namespace {
-
-// 读整个文件；失败返回 nullopt（文件不存在/读不了）
-std::optional<std::string> read_file(const std::string& path) {
-    std::ifstream in(path);
-    if (!in.is_open()) {
-        return std::nullopt;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
-}  // namespace
-
 std::optional<AppConfig> load_config(const std::string& path) {
-    const auto text = read_file(path);
+    const auto text = read_file_text(path);
     if (!text) {
         return std::nullopt;
     }
     try {
         const auto j = nlohmann::json::parse(*text);
         AppConfig cfg;
-        cfg.onebot.ws_url = j.at("onebot").at("ws_url").get<std::string>();
-        cfg.onebot.access_token = j.at("onebot").at("access_token").get<std::string>();
-        cfg.onebot.http_url = j.at("onebot").value("http_url", std::string{});
-        cfg.onebot.http_access_token = j.at("onebot").value("http_access_token", std::string{});
-        cfg.ai.api_base = j.at("ai").at("api_base").get<std::string>();
-        cfg.ai.api_key_env = j.at("ai").at("api_key_env").get<std::string>();
-        cfg.ai.model = j.at("ai").at("model").get<std::string>();
-        cfg.ai.enable_web_search = j.at("ai").value("enable_web_search", false);
-        cfg.debounce_ms = j.value("debounce_ms", 2000);
-        cfg.debounce_max_ms = j.value("debounce_max_ms", 7000);
-        cfg.split_chars = j.value("split_chars", 1800);
-        cfg.worker_threads = j.value("worker_threads", 2);
-        cfg.heartbeat_timeout_ms = j.value("heartbeat_timeout_ms", 45000);
-        cfg.max_history = j.value("max_history", 20);
-        cfg.group_context_limit = j.value("group_context_limit", 15);
-        cfg.incomplete_wait_ms = j.value("incomplete_wait_ms", 2000);
-        cfg.incomplete_max_wait_ms = j.value("incomplete_max_wait_ms", 6000);
-        cfg.user_context_before_count = j.value("user_context_before_count", 10);
-        cfg.user_context_before_seconds = j.value("user_context_before_seconds", 300);
-        cfg.group_history_backfill_count = j.value("group_history_backfill_count", 100);
-        cfg.db_path = j.value("db_path", std::string{});
-        cfg.persona_path = j.value("persona_path", std::string{"config/persona.md"});
-        cfg.data_dir = j.value("data_dir", std::string{"data"});
+        const auto& onebot = j.at(config_keys::kOnebot);
+        cfg.onebot.ws_url = onebot.at(config_keys::kWsUrl).get<std::string>();
+        cfg.onebot.access_token = onebot.at(config_keys::kAccessToken).get<std::string>();
+        cfg.onebot.http_url = onebot.value(config_keys::kHttpUrl, std::string{});
+        cfg.onebot.http_access_token =
+            onebot.value(config_keys::kHttpAccessToken, std::string{});
+        const auto& ai = j.at(config_keys::kAi);
+        cfg.ai.api_base = ai.at(config_keys::kApiBase).get<std::string>();
+        cfg.ai.api_key_env = ai.at(config_keys::kApiKeyEnv).get<std::string>();
+        cfg.ai.model = ai.at(config_keys::kModel).get<std::string>();
+        cfg.ai.enable_web_search = ai.value(config_keys::kEnableWebSearch, false);
+        cfg.debounce_ms = j.value(config_keys::kDebounceMs, 2000);
+        cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 7000);
+        cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
+        cfg.worker_threads = j.value(config_keys::kWorkerThreads, 2);
+        cfg.heartbeat_timeout_ms = j.value(config_keys::kHeartbeatTimeoutMs, 45000);
+        cfg.max_history = j.value(config_keys::kMaxHistory, 20);
+        cfg.group_context_limit = j.value(config_keys::kGroupContextLimit, 15);
+        cfg.incomplete_wait_ms = j.value(config_keys::kIncompleteWaitMs, 2000);
+        cfg.incomplete_max_wait_ms = j.value(config_keys::kIncompleteMaxWaitMs, 6000);
+        cfg.user_context_before_count = j.value(config_keys::kUserContextBeforeCount, 10);
+        cfg.user_context_before_seconds = j.value(config_keys::kUserContextBeforeSeconds, 300);
+        cfg.group_history_backfill_count =
+            j.value(config_keys::kGroupHistoryBackfillCount, 100);
+        cfg.db_path = j.value(config_keys::kDbPath, std::string{});
+        cfg.persona_path =
+            j.value(config_keys::kPersonaPath, std::string{"config/persona.md"});
+        cfg.data_dir = j.value(config_keys::kDataDir, std::string{"data"});
         return cfg;
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;

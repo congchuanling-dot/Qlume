@@ -2,6 +2,7 @@
 #include <string>
 
 #include "qlume/core/onebot.hpp"
+#include "qlume/util/time_utils.hpp"
 
 int main() {
     using qlume::MessageType;

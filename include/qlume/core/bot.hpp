@@ -8,7 +8,6 @@
 #include <functional>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -68,11 +67,6 @@ struct MergedMessage {
     std::vector<std::string> image_urls;  // 消息直接携带的图片地址
     std::vector<TriggerInfo> triggers;    // 本轮所有触发者条目（含补充消息）
 };
-
-// 判断一段文本是否明显没说完（用于自适应等待后续补充消息）。
-// 规则：空文本、以逗号/冒号/分号/破折号/省略号结尾、括号引号未闭合、
-// 以承接词（然后/还有/但是…）结尾均视为未说完。
-bool is_likely_incomplete(std::string_view text);
 
 // 业务引擎：触发判定、防抖合并、Worker 池调度、每会话串行
 class BotEngine {
