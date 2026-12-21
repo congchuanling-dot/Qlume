@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,7 @@
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/persona.hpp"
 #include "qlume/tools/builtin_tools.hpp"
+#include "qlume/tools/search_planner.hpp"
 #include "qlume/tools/web_search_tool.hpp"
 #include "qlume/util/time_utils.hpp"
 
@@ -46,40 +48,43 @@ BOOL WINAPI ctrl_handler(DWORD) {
 
 namespace {
 
+// Windows 命令行参数按系统 ANSI 代码页传入，转为内部统一使用的 UTF-8
+std::string ansi_to_utf8(const char* text) {
+    if (text == nullptr || text[0] == '\0') return {};
+    const int wlen = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
+    if (wlen <= 0) return text;
+    std::wstring wide(static_cast<std::size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, text, -1, wide.data(), wlen);
+    if (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+    if (wide.empty()) return {};
+    const int ulen = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                         static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                                         nullptr);
+    if (ulen <= 0) return text;
+    std::string out(static_cast<std::size_t>(ulen), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(),
+                        ulen, nullptr, nullptr);
+    return out;
+}
+
+// 取文本末尾不超过 max_bytes 的合法 UTF-8 片段（给规划器当对话上下文）
+std::string tail_utf8(const std::string& text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return text;
+    std::size_t start = text.size() - max_bytes;
+    while (start < text.size() &&
+           (static_cast<unsigned char>(text[start]) & 0xC0u) == 0x80u) {
+        ++start;
+    }
+    return text.substr(start);
+}
+
 // 群消息数据库路径：未配置 db_path 时使用 data_dir/qlume.db
 std::string resolve_db_path(const qlume::AppConfig& cfg) {
     if (!cfg.db_path.empty()) return cfg.db_path;
     return cfg.data_dir + "/qlume.db";
 }
 
-// 粗略判断用户消息是否需要实时联网信息（用于预检索，避免多一轮工具调用）
-bool looks_like_search_query(const std::string& text) {
-    if (text.size() < 2) return false;
-    static const char* kWords[] = {
-        "查一下", "查查", "帮我查", "帮忙查", "搜一下", "搜搜", "搜索", "查找",
-        "最新", "新闻", "资讯", "近况", "最近", "近期", "是不是", "有没有", "了吗",
-        "怎么了", "什么情况", "动态", "消息", "报道", "发生", "进展",
-    };
-    for (const char* w : kWords) {
-        if (text.find(w) != std::string::npos) return true;
-    }
-    return false;
-}
-
 // 判断是否需要进入工具调用循环（仓库/B站/群历史/链接等）；普通闲聊走流式直答
-bool looks_like_tool_query(const std::string& text) {
-    static const char* kWords[] = {
-        "http://", "https://", "仓库", "代码", "reposcope", "bilibili", "B站",
-        "群历史", "历史消息", "搜一下", "搜索", "查一下", "帮我查", "查查",
-        "网页", "链接", "文档", "PDF", "pdf", "文件", "转发", "表情包", "表情",
-        "图片", "附件", "README", "项目", "代码库",
-    };
-    for (const char* w : kWords) {
-        if (text.find(w) != std::string::npos) return true;
-    }
-    return false;
-}
-
 bool needs_specific_tools(const std::string& text) {
     static const char* kWords[] = {
         "http://", "https://", "仓库", "代码", "reposcope", "bilibili", "B站",
@@ -233,7 +238,32 @@ std::string build_group_context(qlume::GroupStore& store, qlume::OnebotClient& c
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    const bool check_only = argc > 1 && std::string{argv[1]} == "--check";
+    bool check_only = false;
+    bool search_mode = false;
+    bool search_deep = false;
+    std::string search_query;
+    int search_max = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--check") {
+            check_only = true;
+        } else if (arg == "--search") {
+            if (i + 1 >= argc) {
+                std::cerr << "--search 缺少查询关键词\n";
+                return 1;
+            }
+            search_query = ansi_to_utf8(argv[++i]);
+            search_mode = true;
+        } else if (arg == "--deep") {
+            search_deep = true;
+        } else if (arg == "--max") {
+            if (i + 1 >= argc) {
+                std::cerr << "--max 缺少数值\n";
+                return 1;
+            }
+            search_max = std::atoi(argv[++i]);
+        }
+    }
 
     const auto cfg = qlume::load_config("config/config.json");
     if (!cfg) {
@@ -248,6 +278,112 @@ int main(int argc, char* argv[]) {
 
     if (check_only) {
         std::cout << "config check OK\n";
+        return 0;
+    }
+
+    // 独立搜索调试入口：不启动 QQ 网关，直接打印耗时、来源分布和结果
+    if (search_mode) {
+        auto read_env = [](const std::string& name) -> std::string {
+            if (name.empty()) return {};
+            const char* v = std::getenv(name.c_str());
+            return v == nullptr ? std::string{} : std::string(v);
+        };
+        qlume::WebSearchClient client(cfg->web_search, read_env(cfg->web_search.api_key_env));
+        if (!client.available()) {
+            std::cerr << "web_search 配置不可用（检查 enabled/provider/api_base/api_key_env）\n";
+            return 1;
+        }
+        qlume::SearchPlanner planner(cfg->query_planner,
+                                     read_env(cfg->query_planner.api_key_env));
+        qlume::SemanticReranker reranker(cfg->rerank, read_env(cfg->rerank.api_key_env));
+        const int display_count = search_max > 0 ? search_max : cfg->web_search.max_results;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto elapsed_ms = [&t0]() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+        };
+        std::optional<std::vector<qlume::SearchResult>> results;
+        qlume::SearchPlan plan;
+        bool have_plan = false;
+        long long plan_ms = 0;
+        long long search_stage_ms = 0;
+        long long rerank_ms = 0;
+        if (planner.available()) {
+            std::string plan_err;
+            const auto tp0 = std::chrono::steady_clock::now();
+            auto plan_opt = planner.plan(search_query, {}, &plan_err);
+            plan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - tp0)
+                          .count();
+            if (plan_opt) {
+                plan = *plan_opt;
+                have_plan = true;
+                if (!plan.need_search) {
+                    std::cout << "规划器判定无需搜索（intent=" << plan.intent << "，耗时 "
+                              << elapsed_ms() << "ms）\n";
+                    return 0;
+                }
+                const auto planned = qlume::make_planned_search_input(plan, search_query);
+                int candidate_count = display_count;
+                if (reranker.available() &&
+                    cfg->rerank.max_candidates > candidate_count) {
+                    candidate_count = cfg->rerank.max_candidates;
+                }
+                const auto ts0 = std::chrono::steady_clock::now();
+                results =
+                    client.search_with_plan(planned, candidate_count, search_deep || plan.deep);
+                search_stage_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - ts0)
+                                      .count();
+                if (results && !results->empty() && reranker.available()) {
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    std::string rerank_err;
+                    *results = reranker.rerank(search_query, plan, *results, &rerank_err);
+                    rerank_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - tr0)
+                                    .count();
+                }
+                if (results && static_cast<int>(results->size()) > display_count) {
+                    results->resize(static_cast<std::size_t>(display_count));
+                }
+            } else {
+                std::cerr << "规划器失败（" << plan_err << "），退回规则检索\n";
+            }
+        }
+        if (!results) results = client.search(search_query, display_count, search_deep);
+        const auto elapsed = elapsed_ms();
+        if (!results) {
+            std::cout << "搜索失败：上游不可用或无结果（耗时 " << elapsed << "ms）\n";
+            return 1;
+        }
+        std::map<std::string, int> source_counts;
+        for (const auto& r : *results) {
+            ++source_counts[r.source.empty() ? "未知" : r.source];
+        }
+        std::cout << "搜索「" << search_query << "」 结果 " << results->size() << " 条，耗时 "
+                  << elapsed << "ms（规划 " << plan_ms << "ms / 检索 " << search_stage_ms
+                  << "ms / 重排 " << rerank_ms << "ms）"
+                  << (search_deep ? "（深度）" : "（快路径）") << "\n";
+        if (have_plan) {
+            std::cout << "规划: intent=" << plan.intent << " subject=" << plan.subject
+                      << " deep=" << (plan.deep ? "true" : "false") << " queries=";
+            for (std::size_t i = 0; i < plan.queries.size(); ++i) {
+                if (i > 0) std::cout << " | ";
+                std::cout << plan.queries[i].q;
+            }
+            std::cout << "\n";
+        }
+        std::cout << "来源分布: ";
+        bool first = true;
+        for (const auto& kv : source_counts) {
+            if (!first) std::cout << ", ";
+            std::cout << kv.first << " x" << kv.second;
+            first = false;
+        }
+        if (first) std::cout << "无";
+        std::cout << "\n";
+        std::cout << qlume::WebSearchClient::format_results_for_prompt(*results);
         return 0;
     }
 
@@ -281,16 +417,33 @@ int main(int argc, char* argv[]) {
     // 通用 Agent 工具包：按配置注册 search_group_history / fetch_url / reposcope / biliscope / web_search
     qlume::ToolRegistry tools;
     qlume::register_builtin_tools(tools, *cfg, store);
-    // 预检索客户端：识别到“查一下/最新/是不是…”时先自动搜一轮，结果直接注入上下文
+    // 语义搜索规划与重排：快速模型判断是否搜索、改写子查询、重排候选
+    auto read_env_key = [](const std::string& name) -> std::string {
+        if (name.empty()) return {};
+        const char* env = std::getenv(name.c_str());
+        return env == nullptr ? std::string{} : std::string(env);
+    };
+    std::unique_ptr<qlume::SearchPlanner> planner;
+    if (cfg->query_planner.enabled) {
+        auto p = std::make_unique<qlume::SearchPlanner>(
+            cfg->query_planner, read_env_key(cfg->query_planner.api_key_env));
+        if (p->available()) {
+            planner = std::move(p);
+        } else {
+            std::cerr << "[search] query_planner 已启用但缺少密钥/配置，降级为主模型工具调用\n";
+        }
+    }
+    std::unique_ptr<qlume::SemanticReranker> reranker;
+    if (cfg->rerank.enabled) {
+        auto r = std::make_unique<qlume::SemanticReranker>(
+            cfg->rerank, read_env_key(cfg->rerank.api_key_env));
+        if (r->available()) reranker = std::move(r);
+    }
+    // 预检索客户端：由语义规划器决定是否搜索并注入证据包
     std::unique_ptr<qlume::WebSearchClient> auto_search;
     if (cfg->web_search.enabled) {
-        std::string search_key;
-        if (!cfg->web_search.api_key_env.empty()) {
-            const char* env = std::getenv(cfg->web_search.api_key_env.c_str());
-            if (env != nullptr) search_key = env;
-        }
-        auto search_client =
-            std::make_unique<qlume::WebSearchClient>(cfg->web_search, search_key);
+        auto search_client = std::make_unique<qlume::WebSearchClient>(
+            cfg->web_search, read_env_key(cfg->web_search.api_key_env));
         if (search_client->available()) auto_search = std::move(search_client);
     }
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads,
@@ -563,14 +716,55 @@ int main(int argc, char* argv[]) {
         const std::string prompt_text = quoted_prefix + msg.text;
         prep_ms = lap_ms();
         bool search_prefetched = false;
-        if (auto_search && !prompt_text.empty() && looks_like_search_query(prompt_text)) {
-            if (auto results = auto_search->search(prompt_text, cfg->web_search.max_results)) {
-                if (!results->empty()) {
-                    gctx += "【实时联网搜索结果（已为你检索，请直接据此回答，不要重复调用 web_search）】\n";
-                    gctx += qlume::WebSearchClient::format_results_for_prompt(*results);
-                    gctx += "\n";
-                    search_prefetched = true;
+        bool planner_failed = false;
+        bool plan_need_search = false;
+        if (!prompt_text.empty()) {
+            if (planner && auto_search) {
+                std::string plan_err;
+                const auto plan_opt =
+                    planner->plan(prompt_text, tail_utf8(gctx, 1500), &plan_err);
+                if (plan_opt) {
+                    plan_need_search = plan_opt->need_search;
+                    if (plan_opt->need_search) {
+                        const auto planned =
+                            qlume::make_planned_search_input(*plan_opt, prompt_text);
+                        int candidate_count = cfg->web_search.max_results;
+                        if (reranker && reranker->available() &&
+                            cfg->rerank.max_candidates > candidate_count) {
+                            candidate_count = cfg->rerank.max_candidates;
+                        }
+                        auto results = auto_search->search_with_plan(
+                            planned, candidate_count, plan_opt->deep);
+                        if (results && !results->empty()) {
+                            if (reranker && reranker->available()) {
+                                std::string rerank_err;
+                                *results = reranker->rerank(prompt_text, *plan_opt, *results,
+                                                             &rerank_err);
+                            }
+                            if (static_cast<int>(results->size()) >
+                                cfg->web_search.max_results) {
+                                results->resize(
+                                    static_cast<std::size_t>(cfg->web_search.max_results));
+                            }
+                            std::string evidence = qlume::build_evidence_pack(
+                                *results, cfg->evidence.max_chars);
+                            if (evidence.empty()) {
+                                evidence =
+                                    "【实时联网搜索结果（已为你检索，请直接据此回答）】\n" +
+                                    qlume::WebSearchClient::format_results_for_prompt(*results);
+                            }
+                            gctx += evidence + "\n";
+                            search_prefetched = true;
+                        }
+                    }
+                } else {
+                    planner_failed = true;
+                    std::cerr << "[search] planner 失败，降级为主模型工具调用: " << plan_err
+                              << "\n";
                 }
+            } else {
+                // 未配置/不可用规划器：不做关键词预检索，交给主模型工具循环决定
+                planner_failed = true;
             }
         }
         search_ms = lap_ms();
@@ -647,11 +841,19 @@ int main(int argc, char* argv[]) {
         std::string stream_pending;
         bool stream_suppress = false;
 
-        // 普通闲聊 / 已预检索：不走工具循环，直接流式回答；仓库/链接/文件等才进工具循环
-        const bool use_tool_loop =
-            !tools.empty() &&
-            (search_prefetched ? needs_specific_tools(prompt_text)
-                               : looks_like_tool_query(prompt_text));
+        // 规划器已判定无需搜索且无本地工具需求时直接流式回答；
+        // 规划失败/预检索失败/需要本地工具时进入工具循环（主模型仍可随时补搜）
+        const bool local_tools_needed = needs_specific_tools(prompt_text);
+        bool use_tool_loop = false;
+        if (!tools.empty()) {
+            if (search_prefetched) {
+                use_tool_loop = local_tools_needed;
+            } else if (planner_failed || plan_need_search) {
+                use_tool_loop = true;
+            } else {
+                use_tool_loop = local_tools_needed;
+            }
+        }
         t_mark = Clock::now();
         if (!use_tool_loop) {
             used_streaming = true;

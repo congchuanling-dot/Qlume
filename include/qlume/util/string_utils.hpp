@@ -38,4 +38,7 @@ std::wstring to_wide(const std::string& s);
 // 标准 base64 编码（多模态图片用）
 std::string base64_encode(const std::string& data);
 
+// 解码常见 HTML 实体（命名实体 + 十进制/十六进制数字实体）
+std::string html_unescape(std::string_view text);
+
 }  // namespace qlume

@@ -23,15 +23,54 @@ struct AiConfig {
     int max_retries = 2;      // 网络错误/429/5xx 时的重试次数
 };
 
+// 搜索规划器配置：用快速大模型做语义意图识别 + 子查询改写（取代关键词路由）
+struct QueryPlannerConfig {
+    bool enabled = false;
+    std::string api_base = "https://api.deepseek.com/v1";
+    std::string api_key_env = "DEEPSEEK_API_KEY";
+    std::string model = "deepseek-flash";
+    int timeout_ms = 3000;
+    int max_tokens = 500;
+    int max_queries = 3;
+    int cache_ttl_seconds = 300;
+};
+
+// 语义重排配置：对候选结果做相关性重打分（失败/超时自动退回 BM25 顺序）
+struct RerankConfig {
+    bool enabled = false;
+    std::string api_base = "https://api.deepseek.com/v1";
+    std::string api_key_env = "DEEPSEEK_API_KEY";
+    std::string model = "deepseek-flash";
+    int timeout_ms = 1200;
+    int max_candidates = 8;
+};
+
+// 证据包注入配置
+struct EvidenceConfig {
+    int max_chars = 4500;
+};
+
 // 联网搜索工具配置（Agent Tool 模式，不再依赖模型厂商的 web_search_options）
 struct WebSearchConfig {
     bool enabled = false;
-    std::string provider = "tavily";   // tavily / brave / searxng / bing / so
-                                       // bing 遇到中文查询会自动改用 360 搜索兜底
-    std::string api_base;              // 空则使用 provider 默认地址
+    std::string provider = "tavily";   // tavily / brave / searxng / fusion / bing / so
+                                       // fusion：SearXNG(api_base) + 360/Bing/B站/热榜 并发多源融合
+                                       // bing/so 遇中文查询同样走内置多源融合
+    std::string api_base;              // 空则使用 provider 默认地址；searxng/fusion 填本地服务地址
     std::string api_key_env = "TAVILY_API_KEY";
     int max_results = 5;
-    int timeout_ms = 6000;
+    int timeout_ms = 6000;             // tavily/brave 单请求超时；fusion 下受检索截止时间约束
+    int search_deadline_ms = 1100;     // fusion 检索阶段硬截止（毫秒）
+    int search_extend_ms = 500;        // 结果不足 3 条时的延长等待（快路径，毫秒）
+    int deep_fetch_pages = 2;          // 深度抓取正文的结果条数（上限 3），0 关闭
+    int deep_fetch_timeout_ms = 800;   // 单页正文抓取硬超时（毫秒）
+    int deep_fetch_max_chars = 1000;   // 单页正文节选最大字符数（字节上限）
+    int cache_ttl_seconds = 300;       // 搜索结果缓存时长（秒）
+    int source_failure_threshold = 3;  // 单源连续失败多少次触发熔断
+    int source_cooldown_seconds = 120; // 熔断冷却时长（秒）
+    bool enable_bilibili = true;       // 融合模式启用 B 站原生搜索源
+    bool enable_hot_lists = true;      // 评价/新闻意图启用知乎/百度热榜补充
+    int hot_list_timeout_ms = 500;     // 热榜请求超时（毫秒）
 };
 
 // fetch_url 安全网页抓取配置
@@ -125,6 +164,9 @@ struct AppConfig {
     std::vector<std::int64_t> allowed_groups;   // 非空时只处理这些群
     std::vector<std::int64_t> allowed_users;    // 非空时私聊只允许这些用户（owner/full 除外）
     std::vector<std::int64_t> ignored_users;    // 静默忽略这些用户
+    QueryPlannerConfig query_planner;   // 语义搜索规划（意图识别 + 子查询改写）
+    RerankConfig rerank;                // 语义重排
+    EvidenceConfig evidence;            // 证据包注入
     WebSearchConfig web_search;         // 联网搜索工具
     FetchUrlConfig fetch_url;           // 安全网页抓取工具
     ReposcopeConfig reposcope;          // Git 仓库只读查询工具

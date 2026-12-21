@@ -56,13 +56,45 @@
   "bubble_interval_ms": 180,
   "shutdown_wait_ms": 30000,
   "agent_max_tool_rounds": 4,
+  "query_planner": {
+    "enabled": false,
+    "api_base": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "model": "deepseek-flash",
+    "timeout_ms": 3000,
+    "max_tokens": 500,
+    "max_queries": 3,
+    "cache_ttl_seconds": 300
+  },
+  "rerank": {
+    "enabled": false,
+    "api_base": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "model": "deepseek-flash",
+    "timeout_ms": 1200,
+    "max_candidates": 8
+  },
+  "evidence": {
+    "max_chars": 4500
+  },
   "web_search": {
     "enabled": false,
-    "provider": "tavily",
-    "api_base": "",
-    "api_key_env": "TAVILY_API_KEY",
+    "provider": "fusion",
+    "api_base": "http://127.0.0.1:8888",
+    "api_key_env": "",
     "max_results": 5,
-    "timeout_ms": 6000
+    "timeout_ms": 6000,
+    "search_deadline_ms": 1100,
+    "search_extend_ms": 500,
+    "deep_fetch_pages": 2,
+    "deep_fetch_timeout_ms": 800,
+    "deep_fetch_max_chars": 1000,
+    "cache_ttl_seconds": 300,
+    "source_failure_threshold": 3,
+    "source_cooldown_seconds": 120,
+    "enable_bilibili": true,
+    "enable_hot_lists": true,
+    "hot_list_timeout_ms": 500
   },
   "fetch_url": {
     "timeout_ms": 20000,

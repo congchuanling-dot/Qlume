@@ -71,7 +71,27 @@ inline constexpr char kDescriptionKey[] = "description";
 inline constexpr char kParameters[] = "parameters";
 inline constexpr char kArguments[] = "arguments";
 inline constexpr char kId[] = "id";
+inline constexpr char kTemperature[] = "temperature";
+inline constexpr char kMaxTokens[] = "max_tokens";
+inline constexpr char kResponseFormat[] = "response_format";
 }  // namespace ai_keys
+
+// 搜索规划器 / 重排器输出 JSON 字段
+namespace planner_keys {
+inline constexpr char kNeedSearch[] = "need_search";
+inline constexpr char kConfidence[] = "confidence";
+inline constexpr char kIntent[] = "intent";
+inline constexpr char kSubject[] = "subject";
+inline constexpr char kLanguage[] = "language";
+inline constexpr char kFreshnessRequired[] = "freshness_required";
+inline constexpr char kQueries[] = "queries";
+inline constexpr char kQ[] = "q";
+inline constexpr char kPurpose[] = "purpose";
+inline constexpr char kLang[] = "lang";
+inline constexpr char kKeywords[] = "keywords";
+inline constexpr char kScores[] = "scores";
+inline constexpr char kScore[] = "score";
+}  // namespace planner_keys
 
 // 联网搜索请求/响应字段
 namespace search_keys {
@@ -85,6 +105,9 @@ inline constexpr char kContent[] = "content";
 inline constexpr char kSnippet[] = "snippet";
 inline constexpr char kDescription[] = "description";
 inline constexpr char kWeb[] = "web";
+inline constexpr char kPublishedDate[] = "publishedDate";
+inline constexpr char kEngine[] = "engine";
+inline constexpr char kDeep[] = "deep";
 inline constexpr char kLimit[] = "limit";
 inline constexpr char kDays[] = "days";
 inline constexpr char kDepth[] = "depth";
@@ -103,6 +126,16 @@ inline constexpr char kAi[] = "ai";
 inline constexpr char kRelated[] = "related";
 inline constexpr char kTarget[] = "target";
 inline constexpr char kMax[] = "max";
+inline constexpr char kData[] = "data";
+inline constexpr char kCode[] = "code";
+inline constexpr char kArcurl[] = "arcurl";
+inline constexpr char kPubdate[] = "pubdate";
+inline constexpr char kAuthor[] = "author";
+inline constexpr char kDetailText[] = "detail_text";
+inline constexpr char kWord[] = "word";
+inline constexpr char kCards[] = "cards";
+inline constexpr char kContentKey[] = "content";
+inline constexpr char kExcerpt[] = "excerpt";
 }  // namespace search_keys
 
 // 记忆持久化（sessions.json / memory.json）字段
@@ -184,11 +217,28 @@ inline constexpr char kFullAccessQq[] = "full_access_qq";
 inline constexpr char kAllowedGroups[] = "allowed_groups";
 inline constexpr char kAllowedUsers[] = "allowed_users";
 inline constexpr char kIgnoredUsers[] = "ignored_users";
+inline constexpr char kQueryPlanner[] = "query_planner";
+inline constexpr char kRerank[] = "rerank";
+inline constexpr char kEvidence[] = "evidence";
+inline constexpr char kMaxTokens[] = "max_tokens";
+inline constexpr char kMaxQueries[] = "max_queries";
+inline constexpr char kMaxCandidates[] = "max_candidates";
 inline constexpr char kWebSearch[] = "web_search";
 inline constexpr char kEnabled[] = "enabled";
 inline constexpr char kProvider[] = "provider";
 inline constexpr char kMaxResults[] = "max_results";
 inline constexpr char kTimeoutMs[] = "timeout_ms";
+inline constexpr char kSearchDeadlineMs[] = "search_deadline_ms";
+inline constexpr char kSearchExtendMs[] = "search_extend_ms";
+inline constexpr char kDeepFetchPages[] = "deep_fetch_pages";
+inline constexpr char kDeepFetchTimeoutMs[] = "deep_fetch_timeout_ms";
+inline constexpr char kDeepFetchMaxChars[] = "deep_fetch_max_chars";
+inline constexpr char kCacheTtlSeconds[] = "cache_ttl_seconds";
+inline constexpr char kSourceFailureThreshold[] = "source_failure_threshold";
+inline constexpr char kSourceCooldownSeconds[] = "source_cooldown_seconds";
+inline constexpr char kEnableBilibili[] = "enable_bilibili";
+inline constexpr char kEnableHotLists[] = "enable_hot_lists";
+inline constexpr char kHotListTimeoutMs[] = "hot_list_timeout_ms";
 inline constexpr char kFetchUrl[] = "fetch_url";
 inline constexpr char kMaxBytes[] = "max_bytes";
 inline constexpr char kMaxChars[] = "max_chars";

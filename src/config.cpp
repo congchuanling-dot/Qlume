@@ -94,6 +94,39 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.bubble_interval_ms = j.value(config_keys::kBubbleIntervalMs, 180);
         cfg.shutdown_wait_ms = j.value(config_keys::kShutdownWaitMs, 30000);
         cfg.agent_max_tool_rounds = j.value(config_keys::kAgentMaxToolRounds, 4);
+        const auto qp_it = j.find(config_keys::kQueryPlanner);
+        if (qp_it != j.end() && qp_it->is_object()) {
+            const auto& qp = *qp_it;
+            cfg.query_planner.enabled = qp.value(config_keys::kEnabled, false);
+            cfg.query_planner.api_base = qp.value(
+                config_keys::kApiBase, std::string{"https://api.deepseek.com/v1"});
+            cfg.query_planner.api_key_env =
+                qp.value(config_keys::kApiKeyEnv, std::string{"DEEPSEEK_API_KEY"});
+            cfg.query_planner.model =
+                qp.value(config_keys::kModel, std::string{"deepseek-flash"});
+            cfg.query_planner.timeout_ms = qp.value(config_keys::kTimeoutMs, 3000);
+            cfg.query_planner.max_tokens = qp.value(config_keys::kMaxTokens, 500);
+            cfg.query_planner.max_queries = qp.value(config_keys::kMaxQueries, 3);
+            cfg.query_planner.cache_ttl_seconds =
+                qp.value(config_keys::kCacheTtlSeconds, 300);
+        }
+        const auto rr_it = j.find(config_keys::kRerank);
+        if (rr_it != j.end() && rr_it->is_object()) {
+            const auto& rr = *rr_it;
+            cfg.rerank.enabled = rr.value(config_keys::kEnabled, false);
+            cfg.rerank.api_base = rr.value(
+                config_keys::kApiBase, std::string{"https://api.deepseek.com/v1"});
+            cfg.rerank.api_key_env =
+                rr.value(config_keys::kApiKeyEnv, std::string{"DEEPSEEK_API_KEY"});
+            cfg.rerank.model =
+                rr.value(config_keys::kModel, std::string{"deepseek-flash"});
+            cfg.rerank.timeout_ms = rr.value(config_keys::kTimeoutMs, 1200);
+            cfg.rerank.max_candidates = rr.value(config_keys::kMaxCandidates, 8);
+        }
+        const auto ev_it = j.find(config_keys::kEvidence);
+        if (ev_it != j.end() && ev_it->is_object()) {
+            cfg.evidence.max_chars = ev_it->value(config_keys::kMaxChars, 4500);
+        }
         const auto ws_it = j.find(config_keys::kWebSearch);
         if (ws_it != j.end() && ws_it->is_object()) {
             const auto& ws = *ws_it;
@@ -105,6 +138,23 @@ std::optional<AppConfig> load_config(const std::string& path) {
                 ws.value(config_keys::kApiKeyEnv, std::string{"TAVILY_API_KEY"});
             cfg.web_search.max_results = ws.value(config_keys::kMaxResults, 5);
             cfg.web_search.timeout_ms = ws.value(config_keys::kTimeoutMs, 6000);
+            cfg.web_search.search_deadline_ms =
+                ws.value(config_keys::kSearchDeadlineMs, 1100);
+            cfg.web_search.search_extend_ms = ws.value(config_keys::kSearchExtendMs, 500);
+            cfg.web_search.deep_fetch_pages = ws.value(config_keys::kDeepFetchPages, 2);
+            cfg.web_search.deep_fetch_timeout_ms =
+                ws.value(config_keys::kDeepFetchTimeoutMs, 800);
+            cfg.web_search.deep_fetch_max_chars =
+                ws.value(config_keys::kDeepFetchMaxChars, 1000);
+            cfg.web_search.cache_ttl_seconds = ws.value(config_keys::kCacheTtlSeconds, 300);
+            cfg.web_search.source_failure_threshold =
+                ws.value(config_keys::kSourceFailureThreshold, 3);
+            cfg.web_search.source_cooldown_seconds =
+                ws.value(config_keys::kSourceCooldownSeconds, 120);
+            cfg.web_search.enable_bilibili = ws.value(config_keys::kEnableBilibili, true);
+            cfg.web_search.enable_hot_lists = ws.value(config_keys::kEnableHotLists, true);
+            cfg.web_search.hot_list_timeout_ms =
+                ws.value(config_keys::kHotListTimeoutMs, 500);
         }
         const auto fetch_it = j.find(config_keys::kFetchUrl);
         if (fetch_it != j.end() && fetch_it->is_object()) {

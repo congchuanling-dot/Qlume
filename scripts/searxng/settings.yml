@@ -1,0 +1,57 @@
+use_default_settings:
+  engines:
+    keep_only:
+      - bilibili
+      - bing
+      - brave
+      - brave.news
+      - bing news
+
+general:
+  instance_name: "Qlume Search"
+  debug: false
+  contact_url: "https://github.com/beliveOnly/qlume"
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+  autocomplete: ""
+
+server:
+  secret_key: "qlume-local-searxng-secret-change-me"
+  bind_address: "0.0.0.0"
+  port: 8080
+  # 仅本机 Qlume 调用，关闭限流以便 JSON API 稳定返回
+  limiter: false
+  image_proxy: false
+
+# 国内引擎直连（360 网页/资讯由 Qlume 内置直连抓取），国外引擎经宿主机系统代理访问
+# 单引擎超时 4~5 秒，避免个别慢引擎拖慢整体
+engines:
+  - name: bilibili
+    engine: bilibili
+    categories: [general]
+    disabled: false
+    timeout: 2.5
+  - name: bing
+    engine: bing
+    categories: [general]
+    disabled: false
+    timeout: 2.5
+  - name: brave
+    engine: brave
+    categories: [general]
+    disabled: false
+    timeout: 2.5
+  - name: brave.news
+    engine: brave
+    categories: [news]
+    disabled: false
+    timeout: 2.5
+  - name: bing news
+    engine: bing_news
+    categories: [news]
+    disabled: false
+    timeout: 3.0

@@ -177,7 +177,12 @@ std::optional<std::string> http_request(const std::string& method, const std::st
     const bool is_https = (url.rfind("https://", 0) == 0);
     if (timeout_ms < 1000) timeout_ms = 1000;
 
-    WinHandle session(WinHttpOpen(L"qlume/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    // 本机服务（如本地 SearXNG）直连，避免系统代理把 127.0.0.1 请求转发出去
+    const bool is_local = parts.host == L"127.0.0.1" || parts.host == L"localhost" ||
+                          parts.host == L"::1";
+    WinHandle session(WinHttpOpen(L"qlume/0.1",
+                                  is_local ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                                           : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) return std::nullopt;
     WinHttpSetTimeouts(session.get(), timeout_ms, timeout_ms, timeout_ms, timeout_ms);

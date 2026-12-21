@@ -1,6 +1,7 @@
 #include "qlume/util/string_utils.hpp"
 
 #include <cctype>
+#include <cstdlib>
 
 #include <windows.h>
 
@@ -27,6 +28,25 @@ std::size_t punct_len(const std::string& text, std::size_t pos) {
         }
     }
     return 0;
+}
+
+void append_utf8_codepoint(std::string& out, unsigned long cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
 }
 
 }  // namespace
@@ -121,6 +141,60 @@ std::wstring to_wide(const std::string& s) {
     std::wstring w(static_cast<std::size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::string html_unescape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (ch == '&') {
+            const std::size_t semi = text.find(';', i + 1);
+            if (semi != std::string_view::npos && semi - i <= 12) {
+                const std::string ent(text.substr(i + 1, semi - i - 1));
+                if (!ent.empty() && ent[0] == '#') {
+                    const bool hex = ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X');
+                    const std::string digits = hex ? ent.substr(2) : ent.substr(1);
+                    if (!digits.empty()) {
+                        char* end = nullptr;
+                        const unsigned long cp =
+                            std::strtoul(digits.c_str(), &end, hex ? 16 : 10);
+                        if (end != nullptr && *end == '\0') {
+                            append_utf8_codepoint(out, cp);
+                            i = semi;
+                            continue;
+                        }
+                    }
+                }
+                std::string rep;
+                if (ent == "amp") rep = "&";
+                else if (ent == "lt") rep = "<";
+                else if (ent == "gt") rep = ">";
+                else if (ent == "quot") rep = "\"";
+                else if (ent == "apos") rep = "'";
+                else if (ent == "nbsp" || ent == "ensp" || ent == "emsp" ||
+                         ent == "thinsp") rep = " ";
+                else if (ent == "middot") rep = "·";
+                else if (ent == "hellip") rep = "…";
+                else if (ent == "mdash") rep = "—";
+                else if (ent == "ndash") rep = "–";
+                else if (ent == "ldquo") rep = "“";
+                else if (ent == "rdquo") rep = "”";
+                else if (ent == "lsquo") rep = "‘";
+                else if (ent == "rsquo") rep = "’";
+                else if (ent == "copy") rep = "©";
+                else if (ent == "reg") rep = "®";
+                else if (ent == "trade") rep = "™";
+                if (!rep.empty()) {
+                    out += rep;
+                    i = semi;
+                    continue;
+                }
+            }
+        }
+        out.push_back(ch);
+    }
+    return out;
 }
 
 std::string base64_encode(const std::string& data) {

@@ -25,6 +25,7 @@
 #include "qlume/tools/fetch_url_tool.hpp"
 #include "qlume/tools/group_history_tool.hpp"
 #include "qlume/tools/repo_tool.hpp"
+#include "qlume/tools/search_planner.hpp"
 #include "qlume/tools/web_search_tool.hpp"
 #include "qlume/util/file_utils.hpp"
 #include "qlume/util/time_utils.hpp"
@@ -280,19 +281,361 @@ void test_web_search_offline() {
     WebSearchClient so(cfg, "");
     assert(so.available());
 
+    cfg.provider = "fusion";
+    cfg.api_base = "";
+    assert(WebSearchClient(cfg, "").available());   // api_base 为空时退化为内置多源
+
     cfg.provider = "unknown";
     assert(!WebSearchClient(cfg, "").available());
 
+    // 问句拆解：去前缀、实体提取、评价/时效类扩写子查询
+    {
+        const auto news_qs = build_search_queries("查查openai最新的新闻");
+        assert(news_qs.size() >= 1 && contains(news_qs[0], "openai"));
+        assert(news_qs.size() >= 2 && contains(news_qs[1], "最新消息"));
+
+        const auto eval_qs = build_search_queries("如何评价周杰伦");
+        assert(eval_qs.size() >= 2);
+        assert(eval_qs[0] == "周杰伦 评价");
+        assert(contains(eval_qs[1], "知乎"));
+
+        const auto plain = build_search_queries("DeepSeek R1 发布日期");
+        assert(plain.size() == 1 && plain[0] == "DeepSeek R1 发布日期");
+        assert(build_search_queries("   ").empty());
+        assert(build_search_queries("openai 新闻")[0] == "openai 新闻");
+
+        // 英文时效问句同样拆解（保留主查询并补充中文时效子查询）
+        const auto en_qs = build_search_queries("OpenAI latest news");
+        assert(en_qs.size() >= 2 && en_qs[0] == "OpenAI latest news");
+        assert(contains(en_qs[1], "最新消息"));
+    }
+
+    // URL 归一化：协议/主机小写、去跟踪参数与 fragment、去末尾斜杠
+    {
+        assert(normalize_result_url("https://Example.com/news/?utm_source=x&id=2#top") ==
+               "https://example.com/news?id=2");
+        assert(normalize_result_url("http://example.com/a/") == "https://example.com/a");
+        assert(normalize_result_url("").empty());
+    }
+
+    // 融合排序：跨来源去重合并摘要、新发布优先、按 limit 截断
+    {
+        std::vector<SearchResult> raw = {
+            {"旧闻", "https://example.com/old?utm_source=a", "openai 旧闻摘要", "2020-01-01",
+             "360搜索", ""},
+            {"新讯", "https://example.com/new", "openai 最新动态摘要", "2026-12-20",
+             "searxng-news/bing", ""},
+            {"新讯重复", "https://example.com/new/?spm=1",
+             "openai 最新动态摘要（更完整的版本，包含更多细节信息）", "", "360搜索", ""},
+        };
+        const auto ranked = merge_and_rank_results(raw, "openai 最新", 2);
+        assert(ranked.size() == 2);
+        assert(ranked[0].title == "新讯");
+        assert(contains(ranked[0].snippet, "更完整的版本"));   // 同 URL 合并了更长摘要
+        assert(ranked[1].url.find("old") != std::string::npos);
+        assert(merge_and_rank_results({}, "x", 3).empty());
+
+        // 中英混排问句应能切出 openai 关键词，命中标题的结果排在前面
+        std::vector<SearchResult> mixed = {
+            {"其他动态", "https://a.example/x", "今日无关资讯", "", "360搜索", ""},
+            {"OpenAI 发布新模型", "https://b.example/y", "OpenAI latest news", "", "360搜索", ""},
+        };
+        const auto mixed_ranked = merge_and_rank_results(mixed, "查查openai最新的新闻", 2);
+        assert(mixed_ranked.size() == 2);
+        assert(mixed_ranked[0].title == "OpenAI 发布新模型");
+
+        // 近似重复标题合并（Jaccard > 0.8）
+        assert(title_jaccard_similarity("OpenAI 发布新模型",
+                                        "OpenAI 发布新模型 - 知乎") > 0.8);
+        assert(title_jaccard_similarity("OpenAI 发布新模型", "周杰伦演唱会") < 0.3);
+        std::vector<SearchResult> near_dup = {
+            {"OpenAI 发布新模型", "https://zhihu.com/q/1", "较短摘要", "2026-12-21",
+             "360搜索", ""},
+            {"OpenAI 发布新模型 - 知乎", "https://toutiao.com/a/2",
+             "更长的摘要描述，包含更多细节信息", "2026-12-21", "360搜索", ""},
+        };
+        const auto dup_ranked = merge_and_rank_results(near_dup, "OpenAI 新模型", 5);
+        assert(dup_ranked.size() == 1);
+        assert(contains(dup_ranked[0].snippet, "更长"));
+
+        // 同域名最多 2 条，避免单一站点占满结果
+        std::vector<SearchResult> same_domain = {
+            {"B1", "http://www.bilibili.com/video/1", "OpenAI 相关视频一", "2026-12-21",
+             "searxng/bilibili", ""},
+            {"B2", "http://www.bilibili.com/video/2", "OpenAI 相关视频二", "2026-12-21",
+             "searxng/bilibili", ""},
+            {"B3", "http://www.bilibili.com/video/3", "OpenAI 相关视频三", "2026-12-21",
+             "searxng/bilibili", ""},
+            {"其他来源", "https://news.example.com/a", "OpenAI 新闻", "", "searxng-news/bing news",
+             ""},
+        };
+        const auto diversified = merge_and_rank_results(same_domain, "OpenAI latest news", 3);
+        assert(diversified.size() == 3);
+        int bili_count = 0;
+        for (const auto& item : diversified) {
+            if (item.url.find("bilibili.com") != std::string::npos) ++bili_count;
+        }
+        assert(bili_count == 2);
+    }
+
+    // 意图识别与检索计划
+    {
+        const auto news_plan = build_query_plan("查查openai最新的新闻");
+        assert(news_plan.intent == SearchIntent::kNews);
+        assert(news_plan.subject == "openai");
+        assert(news_plan.wants_news);
+        assert(news_plan.news_query == "openai");
+        assert(!news_plan.deep_recommended);
+        assert(!news_plan.queries.empty());
+
+        const auto eval_plan = build_query_plan("如何评价周杰伦");
+        assert(eval_plan.intent == SearchIntent::kEvaluation);
+        assert(eval_plan.subject == "周杰伦");
+        assert(eval_plan.wants_news);
+        assert(eval_plan.wants_evaluation);
+        assert(eval_plan.deep_recommended);
+        assert(eval_plan.news_query == "周杰伦");
+        assert(eval_plan.queries.size() >= 2);
+
+        const auto en_plan = build_query_plan("OpenAI Latest News");
+        assert(en_plan.intent == SearchIntent::kNews);
+        assert(en_plan.subject == "OpenAI");
+        assert(en_plan.wants_news);
+
+        const auto tech_plan = build_query_plan("CMake 安装 报错");
+        assert(tech_plan.intent == SearchIntent::kTechnical);
+        const auto tech_plan2 = build_query_plan("Python traceback fix");
+        assert(tech_plan2.intent == SearchIntent::kTechnical);
+        const auto general_plan = build_query_plan("DeepSeek R1 发布日期");
+        assert(general_plan.intent == SearchIntent::kGeneral);
+        assert(build_query_plan("   ").queries.empty());
+    }
+
+    // 热榜词条匹配
+    {
+        assert(hot_entry_matches_subject("周杰伦演唱会门票秒罄", "周杰伦"));
+        assert(hot_entry_matches_subject("OpenAI releases GPT-6", "openai"));
+        assert(!hot_entry_matches_subject("某地天气转凉", "周杰伦"));
+        assert(!hot_entry_matches_subject("任意词条", ""));
+    }
+
+    // 搜索结果缓存：命中 / 未命中 / 过期 / 清空与容量
+    {
+        SearchResultCache cache(10, 2);
+        const auto base = std::chrono::steady_clock::now();
+        std::vector<SearchResult> list = {{"标题", "https://example.com/a", "摘要"}};
+        assert(!cache.get("k", base).has_value());
+        cache.put("k", list, base);
+        assert(cache.size() == 1);
+        const auto hit = cache.get("k", base + std::chrono::seconds(5));
+        assert(hit.has_value() && hit->size() == 1);
+        assert(!cache.get("k", base + std::chrono::seconds(10)).has_value());   // 到期剔除
+        assert(cache.size() == 0);
+        cache.put("a", list, base);
+        cache.put("b", list, base);
+        cache.put("c", list, base);   // 超过容量 2 自动清空后写入
+        assert(cache.size() == 1);
+        cache.clear();
+        assert(cache.size() == 0);
+    }
+
+    // 源熔断：连续失败到阈值进入冷却，冷却后放行，成功即恢复
+    {
+        SourceCircuitBreaker breaker(3, 10);
+        assert(breaker.allow("so", 0));
+        breaker.record("so", false, 0);
+        breaker.record("so", false, 100);
+        assert(breaker.allow("so", 200));
+        breaker.record("so", false, 200);   // 第 3 次失败，冷却到 200 + 10000
+        assert(!breaker.allow("so", 500));
+        assert(!breaker.allow("so", 10199));
+        assert(breaker.allow("so", 10200));
+        breaker.record("so", true, 10250);   // 恢复
+        assert(breaker.allow("so", 11000));
+        breaker.record("so", false, 11000);
+        breaker.record("so", false, 11001);
+        assert(breaker.allow("so", 11002));   // 仅 2 次失败，未熔断
+        breaker.reset();
+        assert(breaker.allow("so", 0));
+    }
+
     // 搜索结果格式化（预检索注入上下文用）
     const std::vector<SearchResult> sample = {
-        {"标题A", "http://example.com/a", "摘要A"},
+        {"标题A", "http://example.com/a", "摘要A", "2026-12-20", "searxng/bing", "正文节选A"},
         {"标题B", "", "摘要B"},
     };
     const auto formatted = WebSearchClient::format_results_for_prompt(sample);
     assert(contains(formatted, "[1] 标题A"));
     assert(contains(formatted, "URL: http://example.com/a"));
+    assert(contains(formatted, "来源: searxng/bing | 时间: 2026-12-20"));
+    assert(contains(formatted, "正文节选: 正文节选A"));
     assert(contains(formatted, "[2] 标题B"));
     assert(contains(WebSearchClient::format_results_for_prompt({}), "没有搜索到"));
+}
+
+void test_extract_main_text_offline() {
+    std::cout << "\n########## readability-lite 正文抽取 ##########\n";
+    const std::string html =
+        "<html><head><title>测试页</title><style>body{color:red}</style>"
+        "<script>var secret = 1;</script></head><body>"
+        "<header><div class='logo'>站点Logo 登录 注册</div></header>"
+        "<nav><a href='/'>首页</a> <a href='/news'>新闻</a> <a href='/sports'>体育</a></nav>"
+        "<article><h1>OpenAI 发布新模型</h1>"
+        "<p>第一段正文内容，介绍了新模型的发布时间、主要能力和使用方式。"
+        "这一段包含足够多的中文标点，帮助识别为正文段落。</p>"
+        "<p>第二段正文内容，讨论了模型评测结果、价格变化以及开发者反馈，"
+        "并引用了多个来源的详细数据。</p>"
+        "<p><a href='https://example.com/more'>更多信息</a></p></article>"
+        "<footer>版权所有 © 2026 示例网站</footer>"
+        "</body></html>";
+    const std::string text = extract_main_text(html);
+    show("extract_main_text 示例", text + "\n");
+    assert(contains(text, "OpenAI 发布新模型"));
+    assert(contains(text, "第一段正文内容"));
+    assert(contains(text, "第二段正文内容"));
+    assert(!contains(text, "站点Logo"));
+    assert(!contains(text, "首页"));
+    assert(!contains(text, "版权所有"));
+    assert(!contains(text, "secret"));
+
+    // 实体解码与无结构文本兜底
+    const std::string simple = "<div>Hello &amp; World &lt;3</div>";
+    assert(contains(extract_main_text(simple), "Hello & World <3"));
+    assert(extract_main_text("").empty());
+}
+
+void test_search_planner_offline() {
+    std::cout << "\n########## search_planner 离线校验 ##########\n";
+    // 规划 JSON 解析：完整字段、query 对象/字符串、去重、数量上限、非法输入
+    {
+        SearchPlan plan;
+        const std::string good = R"({
+            "need_search": true,
+            "confidence": 0.93,
+            "intent": "evaluation",
+            "subject": "周杰伦",
+            "language": "zh",
+            "freshness_required": true,
+            "deep": true,
+            "queries": [
+                {"q": "周杰伦 评价 口碑", "purpose": "opinion", "lang": "zh"},
+                {"q": "周杰伦 知乎 如何评价", "purpose": "main", "lang": "zh"},
+                {"q": "周杰伦 评价 口碑", "purpose": "opinion", "lang": "zh"},
+                {"q": "Jay Chou reception", "purpose": "global", "lang": "en"},
+                {"q": "第五条应被上限截断", "purpose": "main", "lang": "zh"}
+            ],
+            "keywords": ["周杰伦", "评价", "口碑", "周杰伦"]
+        })";
+        assert(parse_search_plan_json(good, 3, plan));
+        assert(plan.need_search);
+        assert(plan.confidence > 0.9 && plan.confidence <= 1.0);
+        assert(plan.intent == "evaluation");
+        assert(plan.subject == "周杰伦");
+        assert(plan.freshness_required && plan.deep);
+        assert(plan.queries.size() == 3);   // 一条重复 + max_queries 截断
+        assert(plan.queries[0].purpose == "opinion");
+        assert(plan.keywords.size() == 3);  // 去重
+
+        SearchPlan fenced;
+        assert(parse_search_plan_json(
+            "```json\n{\"need_search\": false, \"intent\": \"chat\", \"queries\": []}\n```", 4,
+            fenced));
+        assert(!fenced.need_search);
+        assert(fenced.intent == "chat");
+
+        SearchPlan bad;
+        assert(!parse_search_plan_json("not json", 4, bad));
+        assert(!parse_search_plan_json("[]", 4, bad));
+        assert(!parse_search_plan_json("{\"queries\": [\"abc\"]", 4, bad));
+
+        SearchPlan string_queries;
+        assert(parse_search_plan_json(
+            "{\"need_search\":true,\"intent\":\"news\",\"queries\":[\"openai 最新消息\",\"\"]}",
+            4, string_queries));
+        assert(string_queries.queries.size() == 1);
+        assert(string_queries.queries[0].q == "openai 最新消息");
+    }
+
+    // 计划 -> 检索输入映射
+    {
+        SearchPlan plan;
+        plan.need_search = true;
+        plan.intent = "evaluation";
+        plan.subject = "周杰伦";
+        plan.freshness_required = true;
+        plan.deep = true;
+        plan.queries = {{"周杰伦 评价 口碑", "opinion", "zh"},
+                        {"周杰伦 最新动态", "news", "zh"},
+                        {"周杰伦 知乎", "main", "zh"}};
+        plan.keywords = {"周杰伦", "评价"};
+        const auto input = make_planned_search_input(plan, "如何评价周杰伦");
+        assert(input.original_query == "如何评价周杰伦");
+        assert(input.queries.size() == 3);
+        assert(input.primary_query == "周杰伦 知乎");       // main 优先
+        assert(input.news_query == "周杰伦 最新动态");       // news purpose 优先
+        assert(input.intent == SearchIntent::kEvaluation);
+        assert(input.wants_news && input.deep_hint);
+        assert(input.rank_query == "周杰伦");   // 泛词“评价”不参与排序词
+
+        SearchPlan empty_queries;
+        empty_queries.subject = "OpenAI";
+        const auto fallback = make_planned_search_input(empty_queries, "OpenAI 新闻");
+        assert(fallback.queries.size() == 1);
+        assert(fallback.primary_query == "OpenAI 新闻");
+        assert(fallback.news_query == "OpenAI");
+        assert(fallback.rank_query == "OpenAI");
+    }
+
+    // 重排评分解析与融合排序（缺失评分用原排序分兜底）
+    {
+        std::vector<int> ids;
+        std::vector<double> scores;
+        assert(parse_rerank_scores_json(
+            "{\"scores\":[{\"id\":1,\"score\":4},{\"id\":2,\"score\":9.5},{\"id\":\"3\",\"score\":12}]}",
+            ids, scores));
+        assert(ids.size() == 3);
+        assert(scores[1] > 9.0 && scores[2] <= 10.0);   // 越界分数裁剪到 10
+        assert(!parse_rerank_scores_json("oops", ids, scores));
+        assert(!parse_rerank_scores_json("{\"scores\":[]}", ids, scores));
+
+        std::vector<SearchResult> cand = {
+            {"A", "https://a.example/1", "摘要A", "", "360搜索", "", 0.9},
+            {"B", "https://b.example/2", "摘要B", "", "360搜索", "", 0.6},
+            {"C", "https://c.example/3", "摘要C", "", "360搜索", "", 0.4},
+        };
+        const auto reordered = apply_rerank_scores(cand, {1, 2, 3}, {2.0, 9.0, 5.0});
+        assert(reordered.size() == 3);
+        assert(reordered[0].title == "B");   // 重排模型把 B 提到第一
+        assert(reordered[1].title == "C");
+        const auto unchanged = apply_rerank_scores(cand, {}, {});
+        assert(unchanged[0].title == "A");
+    }
+
+    // 证据包：编号、来源/时间/链接、相似摘要去重、长度上限
+    {
+        const std::string same_snippet =
+            "OpenAI 发布了新一代模型，提升了推理能力和上下文窗口，并公布了接口价格。";
+        std::vector<SearchResult> results = {
+            {"OpenAI 发布新模型 - 媒体A", "https://news.a.example/1", same_snippet,
+             "2026-12-21", "360资讯", "发布了新一代模型，提升了推理能力。"},
+            {"OpenAI 发布新模型 - 媒体B", "https://news.b.example/2", same_snippet,
+             "2026-12-21", "360资讯", ""},
+            {"OpenAI 新模型评测", "https://news.c.example/3",
+             "评测显示新模型在代码与数学基准上明显提升，但价格也同步上涨。", "2026-12-20",
+             "searxng/brave", ""},
+        };
+        const std::string pack = build_evidence_pack(results, 4500);
+        show("evidence pack", pack + "\n");
+        assert(pack.find("[1]") != std::string::npos);
+        assert(pack.find("[2]") != std::string::npos);
+        assert(pack.find("https://news.a.example/1") != std::string::npos);
+        assert(pack.find("来源: 360资讯 | 时间: 2026-12-21") != std::string::npos);
+        assert(pack.find("媒体B") == std::string::npos);   // 相似摘要去重
+        assert(pack.find("OpenAI 新模型评测") != std::string::npos);
+        const std::string tiny = build_evidence_pack(results, 120);
+        assert(tiny.size() <= 200u);   // 截断但仍保留至少第一条
+        assert(build_evidence_pack({}, 4500).empty());
+    }
 }
 
 void test_group_history_offline() {
@@ -413,6 +756,45 @@ void test_config_loading_new_fields() {
                 "max_doc_chars": 789,
                 "max_frames": 2,
                 "max_media_bytes": 1000
+            },
+            "query_planner": {
+                "enabled": true,
+                "api_base": "https://planner.example/v1",
+                "api_key_env": "PLANNER_KEY",
+                "model": "fast-model",
+                "timeout_ms": 2222,
+                "max_tokens": 333,
+                "max_queries": 3,
+                "cache_ttl_seconds": 45
+            },
+            "rerank": {
+                "enabled": true,
+                "api_base": "https://rerank.example/v1",
+                "api_key_env": "RERANK_KEY",
+                "model": "rerank-model",
+                "timeout_ms": 1111,
+                "max_candidates": 8
+            },
+            "evidence": {
+                "max_chars": 3000
+            },
+            "web_search": {
+                "enabled": true,
+                "provider": "fusion",
+                "api_base": "http://127.0.0.1:8080",
+                "max_results": 7,
+                "timeout_ms": 4321,
+                "search_deadline_ms": 900,
+                "search_extend_ms": 300,
+                "deep_fetch_pages": 3,
+                "deep_fetch_timeout_ms": 2500,
+                "deep_fetch_max_chars": 800,
+                "cache_ttl_seconds": 60,
+                "source_failure_threshold": 5,
+                "source_cooldown_seconds": 30,
+                "enable_bilibili": false,
+                "enable_hot_lists": false,
+                "hot_list_timeout_ms": 400
             }
         })";
     }
@@ -455,6 +837,37 @@ void test_config_loading_new_fields() {
         assert(cfg->extract.max_doc_chars == 789);
         assert(cfg->extract.max_frames == 2);
         assert(cfg->extract.max_media_bytes == 1000);
+        assert(cfg->web_search.enabled);
+        assert(cfg->web_search.provider == "fusion");
+        assert(cfg->web_search.api_base == "http://127.0.0.1:8080");
+        assert(cfg->web_search.max_results == 7);
+        assert(cfg->web_search.timeout_ms == 4321);
+        assert(cfg->web_search.deep_fetch_pages == 3);
+        assert(cfg->web_search.deep_fetch_timeout_ms == 2500);
+        assert(cfg->web_search.search_deadline_ms == 900);
+        assert(cfg->web_search.search_extend_ms == 300);
+        assert(cfg->web_search.deep_fetch_max_chars == 800);
+        assert(cfg->web_search.cache_ttl_seconds == 60);
+        assert(cfg->web_search.source_failure_threshold == 5);
+        assert(cfg->web_search.source_cooldown_seconds == 30);
+        assert(!cfg->web_search.enable_bilibili);
+        assert(!cfg->web_search.enable_hot_lists);
+        assert(cfg->web_search.hot_list_timeout_ms == 400);
+        assert(cfg->query_planner.enabled);
+        assert(cfg->query_planner.api_base == "https://planner.example/v1");
+        assert(cfg->query_planner.api_key_env == "PLANNER_KEY");
+        assert(cfg->query_planner.model == "fast-model");
+        assert(cfg->query_planner.timeout_ms == 2222);
+        assert(cfg->query_planner.max_tokens == 333);
+        assert(cfg->query_planner.max_queries == 3);
+        assert(cfg->query_planner.cache_ttl_seconds == 45);
+        assert(cfg->rerank.enabled);
+        assert(cfg->rerank.api_base == "https://rerank.example/v1");
+        assert(cfg->rerank.api_key_env == "RERANK_KEY");
+        assert(cfg->rerank.model == "rerank-model");
+        assert(cfg->rerank.timeout_ms == 1111);
+        assert(cfg->rerank.max_candidates == 8);
+        assert(cfg->evidence.max_chars == 3000);
     }
     // 缺省配置：新字段全部有安全默认值，旧配置文件可直接兼容
     {
@@ -472,6 +885,30 @@ void test_config_loading_new_fields() {
         assert(cfg->incomplete_wait_ms == 1000);
         assert(cfg->incomplete_max_wait_ms == 4000);
         assert(cfg->web_search.timeout_ms == 6000);
+        assert(cfg->web_search.search_deadline_ms == 1100);
+        assert(cfg->web_search.search_extend_ms == 500);
+        assert(cfg->web_search.deep_fetch_pages == 2);
+        assert(cfg->web_search.deep_fetch_timeout_ms == 800);
+        assert(cfg->web_search.deep_fetch_max_chars == 1000);
+        assert(cfg->web_search.cache_ttl_seconds == 300);
+        assert(cfg->web_search.source_failure_threshold == 3);
+        assert(cfg->web_search.source_cooldown_seconds == 120);
+        assert(cfg->web_search.enable_bilibili);
+        assert(cfg->web_search.enable_hot_lists);
+        assert(cfg->web_search.hot_list_timeout_ms == 500);
+        assert(!cfg->query_planner.enabled);
+        assert(cfg->query_planner.api_base == "https://api.deepseek.com/v1");
+        assert(cfg->query_planner.api_key_env == "DEEPSEEK_API_KEY");
+        assert(cfg->query_planner.model == "deepseek-flash");
+        assert(cfg->query_planner.timeout_ms == 3000);
+        assert(cfg->query_planner.max_tokens == 500);
+        assert(cfg->query_planner.max_queries == 3);
+        assert(cfg->query_planner.cache_ttl_seconds == 300);
+        assert(!cfg->rerank.enabled);
+        assert(cfg->rerank.model == "deepseek-flash");
+        assert(cfg->rerank.timeout_ms == 1200);
+        assert(cfg->rerank.max_candidates == 8);
+        assert(cfg->evidence.max_chars == 4500);
         assert(cfg->shutdown_wait_ms == 30000);
         assert(cfg->max_bubbles == 6);
         assert(cfg->bubble_soft_chars == 140);
@@ -654,6 +1091,31 @@ void test_live() {
         show("web_search openai 新闻（中文查询走 360 兜底）", r3 + "\n");
     }
 
+    // web_search：fusion 多源融合 + 深度正文抓取（本地 SearXNG 若已启动则一并参与）
+    {
+        std::cout << "\n########## web_search live (provider=fusion) ##########\n";
+        WebSearchConfig cfg;
+        cfg.enabled = true;
+        cfg.provider = "fusion";
+        cfg.api_base = "http://127.0.0.1:8888";
+        cfg.max_results = 5;
+        cfg.timeout_ms = 9000;
+        cfg.deep_fetch_pages = 2;
+        cfg.deep_fetch_timeout_ms = 6000;
+        WebSearchClient client(cfg, "");
+        ToolRegistry reg;
+        client.register_tools(reg);
+        const auto r1 = reg.execute(
+            "web_search", R"({"query":"查查openai最新的新闻","max_results":5})");
+        show("web_search fusion openai 最新新闻", r1 + "\n");
+        assert(contains(r1, "openai") || contains(r1, "OpenAI"));
+        const auto r2 =
+            reg.execute("web_search", R"({"query":"如何评价周杰伦","max_results":3})");
+        show("web_search fusion 如何评价周杰伦", r2 + "\n");
+        assert(contains(r2, "周杰伦"));
+        assert(contains(r2, "来源:"));
+    }
+
     // reposcope：对当前 Qlume 仓库做真实只读查询
     {
         std::cout << "\n########## reposcope live (Qlume 仓库) ##########\n";
@@ -762,6 +1224,8 @@ int main(int argc, char** argv) {
     test_reposcope_offline();
     test_biliscope_offline();
     test_web_search_offline();
+    test_extract_main_text_offline();
+    test_search_planner_offline();
     test_group_history_offline();
     test_config_loading_new_fields();
     test_extractor_script();

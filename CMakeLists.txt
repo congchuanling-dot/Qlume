@@ -48,6 +48,7 @@ add_library(qlume_tools STATIC
     src/tools/builtin_tools.cpp
     src/tools/fetch_url_tool.cpp
     src/tools/web_search_tool.cpp
+    src/tools/search_planner.cpp
     src/tools/biliscope_tool.cpp
     src/tools/repo_tool.cpp
     src/tools/group_history_tool.cpp

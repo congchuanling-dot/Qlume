@@ -7,6 +7,9 @@
 
 namespace qlume {
 
+// 把 HTML 抽成正文纯文本（readability-lite：去脚本/导航/页脚，按文本密度选主内容块）
+std::string extract_main_text(const std::string& html);
+
 // 安全网页抓取工具：只允许公网 http/https，带 SSRf 防护、重定向校验、
 // 下载大小/超时/输出字符数限制，并把 HTML 转成可读文本。
 class FetchUrlClient {

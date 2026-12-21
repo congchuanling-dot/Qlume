@@ -306,7 +306,8 @@ bool http_get_once(const ParsedUrl& url, int timeout_ms, std::size_t max_bytes,
         request.get(),
         L"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         L"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"
-        L"Accept: text/html,application/xhtml+xml,application/json,text/plain,*/*\r\n",
+        L"Accept: text/html,application/xhtml+xml,application/json,text/plain,*/*\r\n"
+        L"Accept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n",
         static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
 
     BOOL ok = WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -365,107 +366,236 @@ std::string resolve_redirect(const ParsedUrl& base, const std::string& location)
     return origin + dir + location;
 }
 
-std::string html_to_text(const std::string& html) {
+bool is_skip_content_tag(const std::string& tag) {
+    static const char* kSkip[] = {
+        "script", "style", "noscript", "textarea", "template", "svg", "iframe",
+        "nav", "header", "footer", "aside", "form",
+    };
+    for (const char* t : kSkip) {
+        if (tag == t) return true;
+    }
+    return false;
+}
+
+bool is_block_tag(const std::string& tag) {
+    static const char* kBlocks[] = {
+        "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section",
+        "article", "main", "blockquote", "pre", "td", "th", "ul", "ol", "table",
+        "dl", "dt", "dd", "hr",
+    };
+    for (const char* b : kBlocks) {
+        if (tag == b) return true;
+    }
+    return false;
+}
+
+// 去掉注释和整块非正文标签（脚本/样式/导航/页眉页脚等）
+std::string strip_non_content_blocks(const std::string& html) {
     const std::string lower = to_lower(html);
     std::string out;
     out.reserve(html.size());
     std::size_t i = 0;
     while (i < html.size()) {
-        if (lower.compare(i, 4, "<!--") == 0) {
-            const std::size_t end = html.find("-->", i + 4);
-            i = (end == std::string::npos) ? html.size() : end + 3;
-            continue;
-        }
-        const char* skip_close = nullptr;
-        if (lower.compare(i, 7, "<script") == 0) skip_close = "</script";
-        else if (lower.compare(i, 6, "<style") == 0) skip_close = "</style";
-        else if (lower.compare(i, 9, "<noscript") == 0) skip_close = "</noscript";
-        else if (lower.compare(i, 9, "<textarea") == 0) skip_close = "</textarea";
-        else if (lower.compare(i, 9, "<template") == 0) skip_close = "</template";
-        if (skip_close != nullptr) {
-            const std::size_t close = lower.find(skip_close, i + 1);
-            if (close == std::string::npos) break;
-            const std::size_t gt = lower.find('>', close);
-            i = (gt == std::string::npos) ? html.size() : gt + 1;
-            continue;
-        }
-        const char c = html[i];
-        if (c == '<') {
-            const std::size_t end = html.find('>', i + 1);
-            if (end == std::string::npos) break;
+        if (html[i] == '<') {
+            if (lower.compare(i, 4, "<!--") == 0) {
+                const std::size_t end = html.find("-->", i + 4);
+                i = (end == std::string::npos) ? html.size() : end + 3;
+                continue;
+            }
+            std::size_t k = i + 1;
+            bool closing = false;
+            if (k < html.size() && html[k] == '/') {
+                closing = true;
+                ++k;
+            }
             std::string tag;
-            for (std::size_t k = i + 1; k < end && k < i + 24; ++k) {
-                const char ch = lower[k];
-                if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '/') {
-                    tag.push_back(ch);
-                } else if (!tag.empty()) {
-                    break;
+            while (k < html.size() &&
+                   (std::isalnum(static_cast<unsigned char>(lower[k])) || lower[k] == '-')) {
+                tag.push_back(lower[k]);
+                ++k;
+            }
+            if (!closing && !tag.empty() && is_skip_content_tag(tag)) {
+                const std::string close_needle = "</" + tag;
+                const std::size_t close = lower.find(close_needle, k);
+                if (close == std::string::npos) break;
+                const std::size_t gt = lower.find('>', close);
+                i = (gt == std::string::npos) ? html.size() : gt + 1;
+                continue;
+            }
+        }
+        out.push_back(html[i]);
+        ++i;
+    }
+    return out;
+}
+
+struct ArticleBlock {
+    std::string text;
+    std::size_t link_chars = 0;
+    bool in_article = false;
+    bool heading = false;
+};
+
+void flush_article_block(std::vector<ArticleBlock>& blocks, std::string& current,
+                         std::size_t& link_chars, bool in_article, bool heading) {
+    const std::string text = trim_whitespace(html_unescape(current));
+    if (!text.empty()) {
+        ArticleBlock block;
+        block.text = text;
+        block.link_chars = link_chars;
+        block.in_article = in_article;
+        block.heading = heading;
+        blocks.push_back(std::move(block));
+    }
+    current.clear();
+    link_chars = 0;
+}
+
+std::size_t count_utf8_chars(const std::string& text) {
+    std::size_t n = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0u) != 0x80u) ++n;
+    }
+    return n;
+}
+
+std::size_t count_punctuation(const std::string& text) {
+    std::size_t n = 0;
+    for (char c : text) {
+        if (c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':') ++n;
+    }
+    static const char* kZhPunct[] = {"，", "。", "！", "？", "；", "：", "、"};
+    for (const char* p : kZhPunct) {
+        n += count_occurrences(text, p);
+    }
+    return n;
+}
+
+double article_block_score(const ArticleBlock& block) {
+    const std::size_t chars = count_utf8_chars(block.text);
+    if (chars < 6) return 0.0;
+    const double len = static_cast<double>(chars);
+    const double punct = static_cast<double>(count_punctuation(block.text));
+    const double total_bytes = static_cast<double>(block.text.size());
+    const double link_ratio =
+        total_bytes > 0.0 ? static_cast<double>(block.link_chars) / total_bytes : 0.0;
+    double score = len * (1.0 + 0.06 * punct);
+    score *= 1.0 - 1.5 * (std::min)(link_ratio, 0.8);
+    if (link_ratio > 0.5 && chars < 120) score *= 0.25;
+    if (block.in_article) score += 25.0;
+    if (block.heading) score += 8.0;
+    return score;
+}
+
+std::string truncate_utf8_keep_head(const std::string& text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return text;
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) --cut;
+    return text.substr(0, cut);
+}
+
+// 解析 HTML 文本块并按文本密度选择主内容
+std::string extract_main_text_impl(const std::string& html) {
+    const std::string body = strip_non_content_blocks(html);
+    const std::string lower = to_lower(body);
+    std::vector<ArticleBlock> blocks;
+    std::string current;
+    std::size_t link_chars = 0;
+    int article_depth = 0;
+    int anchor_depth = 0;
+    bool heading = false;
+
+    std::size_t i = 0;
+    while (i < body.size()) {
+        if (body[i] == '<') {
+            const std::size_t end = body.find('>', i + 1);
+            if (end == std::string::npos) break;
+            std::size_t k = i + 1;
+            bool closing = false;
+            if (k < end && body[k] == '/') {
+                closing = true;
+                ++k;
+            }
+            std::string tag;
+            while (k < end && (std::isalnum(static_cast<unsigned char>(lower[k])) ||
+                               lower[k] == '-')) {
+                tag.push_back(lower[k]);
+                ++k;
+            }
+            const bool self_closing =
+                end > i + 1 && body[end - 1] == '/' ||
+                tag == "br" || tag == "hr" || tag == "img" || tag == "meta" ||
+                tag == "link" || tag == "input";
+            if (tag == "a") {
+                if (closing) {
+                    if (anchor_depth > 0) --anchor_depth;
+                } else if (!self_closing) {
+                    ++anchor_depth;
                 }
             }
-            if (tag.rfind("/", 0) == 0) tag.erase(0, 1);
-            static const char* kBlocks[] = {
-                "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-                "section", "article", "header", "footer", "ul", "ol", "table",
-            };
-            bool block = false;
-            for (const char* b : kBlocks) {
-                if (tag == b) {
-                    block = true;
-                    break;
+            if (tag == "article" || tag == "main") {
+                if (closing) {
+                    flush_article_block(blocks, current, link_chars, article_depth > 0, heading);
+                    heading = false;
+                    if (article_depth > 0) --article_depth;
+                } else {
+                    flush_article_block(blocks, current, link_chars, article_depth > 0, heading);
+                    heading = false;
+                    ++article_depth;
+                }
+            } else if (tag == "br") {
+                current.push_back(' ');
+            } else if (tag == "h1" || tag == "h2" || tag == "h3") {
+                if (closing) {
+                    flush_article_block(blocks, current, link_chars, article_depth > 0,
+                                        heading);
+                    heading = false;
+                } else {
+                    flush_article_block(blocks, current, link_chars, article_depth > 0, heading);
+                    heading = true;
+                }
+            } else if (is_block_tag(tag)) {
+                if (closing || !self_closing) {
+                    flush_article_block(blocks, current, link_chars, article_depth > 0, heading);
+                    heading = false;
                 }
             }
-            if (block) out.push_back('\n');
             i = end + 1;
             continue;
         }
-        if (c == '&') {
-            const std::size_t semi = html.find(';', i + 1);
-            if (semi != std::string::npos && semi - i <= 12) {
-                const std::string ent = html.substr(i + 1, semi - i - 1);
-                std::string rep;
-                if (ent == "nbsp") rep = " ";
-                else if (ent == "amp") rep = "&";
-                else if (ent == "lt") rep = "<";
-                else if (ent == "gt") rep = ">";
-                else if (ent == "quot") rep = "\"";
-                else if (ent == "apos" || ent == "#39") rep = "'";
-                if (!rep.empty()) {
-                    out += rep;
-                    i = semi + 1;
-                    continue;
-                }
-            }
-        }
-        out.push_back(c);
+        current.push_back(body[i]);
+        if (anchor_depth > 0) ++link_chars;
         ++i;
     }
+    flush_article_block(blocks, current, link_chars, article_depth > 0, heading);
 
-    // 压缩空白：保留最多两个连续换行（段落），去掉多余空格
-    std::string cleaned;
-    cleaned.reserve(out.size());
-    bool prev_space = false;
-    int newlines = 0;
-    for (char c : out) {
-        if (c == '\r') continue;
-        if (c == ' ' || c == '\t') {
-            if (!prev_space && !cleaned.empty()) {
-                cleaned.push_back(' ');
-                prev_space = true;
-            }
-            continue;
+    std::size_t best = blocks.size();
+    double best_score = 0.0;
+    for (std::size_t idx = 0; idx < blocks.size(); ++idx) {
+        const double s = article_block_score(blocks[idx]);
+        if (s > best_score) {
+            best_score = s;
+            best = idx;
         }
-        prev_space = false;
-        if (c == '\n') {
-            ++newlines;
-            continue;
-        }
-        if (newlines > 0 && !cleaned.empty()) {
-            cleaned += (newlines >= 2) ? "\n\n" : "\n";
-        }
-        newlines = 0;
-        cleaned.push_back(c);
     }
-    return trim_whitespace(cleaned);
+    if (best == blocks.size() || best_score <= 0.0) {
+        std::string fallback;
+        for (const auto& b : blocks) {
+            if (!fallback.empty()) fallback += "\n\n";
+            fallback += b.text;
+        }
+        return truncate_utf8_keep_head(trim_whitespace(fallback), 40000);
+    }
+
+    const double threshold = best_score * 0.30;
+    std::string out;
+    for (const auto& b : blocks) {
+        if (article_block_score(b) < threshold) continue;
+        if (!out.empty()) out += "\n\n";
+        out += b.text;
+    }
+    if (out.empty()) out = blocks[best].text;
+    return truncate_utf8_keep_head(trim_whitespace(out), 40000);
 }
 
 std::string truncate_output(const std::string& text, int max_chars) {
@@ -477,6 +607,10 @@ std::string truncate_output(const std::string& text, int max_chars) {
 }
 
 }  // namespace
+
+std::string extract_main_text(const std::string& html) {
+    return extract_main_text_impl(html);
+}
 
 FetchUrlClient::FetchUrlClient(FetchUrlConfig config) : config_(config) {}
 
@@ -529,7 +663,7 @@ std::string FetchUrlClient::fetch(const std::string& url) const {
         }
         std::string text;
         if (ct_lower.find("html") != std::string::npos || ct_lower.empty()) {
-            text = html_to_text(resp.body);
+            text = extract_main_text(resp.body);
         } else {
             text = trim_whitespace(resp.body);
         }
