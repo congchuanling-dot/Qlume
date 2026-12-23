@@ -13,3 +13,4 @@ config/config.json
 # 运行时数据
 data/
 *.log
+__pycache__/

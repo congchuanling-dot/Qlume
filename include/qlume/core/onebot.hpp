@@ -141,7 +141,7 @@ std::string format_group_message_line(const GroupMessage& msg);
 
 // 待发送的回复消息段（发送侧）：文本 / QQ 表情 / 引用 / @ / 表情包 / 图片
 struct ReplySegment {
-    enum class Kind { kText, kFace, kReply, kAt, kSticker, kImage };
+    enum class Kind { kText, kFace, kReply, kAt, kSticker, kImage, kRecord };
     Kind kind = Kind::kText;
     std::string data;   // text 内容 / face id / reply message_id / at qq / sticker id / image path
 };

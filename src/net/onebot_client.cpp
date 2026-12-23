@@ -222,6 +222,9 @@ nlohmann::json segments_to_json(const std::vector<ReplySegment>& segments) {
         } else if (s.kind == ReplySegment::Kind::kAt) {
             arr.push_back({{onebot_keys::kType, "at"},
                            {onebot_keys::kData, {{onebot_keys::kQq, s.data}}}});
+        } else if (s.kind == ReplySegment::Kind::kRecord) {
+            arr.push_back({{onebot_keys::kType, "record"},
+                           {onebot_keys::kData, {{onebot_keys::kFile, s.data}}}});
         } else if (s.kind == ReplySegment::Kind::kImage) {
             arr.push_back({{onebot_keys::kType, "image"},
                            {onebot_keys::kData, {{onebot_keys::kFile, s.data}}}});
@@ -354,6 +357,11 @@ bool OnebotClient::send_group_msg(std::int64_t group_id,
                                   int timeout_ms) {
     return send_message_and_wait("send_group_msg", onebot_keys::kGroupId, group_id,
                                  segments, timeout_ms);
+}
+
+bool OnebotClient::connected() {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    return static_cast<bool>(websocket_);
 }
 
 bool OnebotClient::send_raw(const std::string& text) {
@@ -584,6 +592,21 @@ std::optional<DownloadedMedia> OnebotClient::download_media(const MediaRef& ref,
                                                             std::size_t max_bytes) const {
     std::string url = ref.url;
     std::string filename = ref.name;
+    if (ref.type == SegmentType::kRecord && !ref.file.empty() && !http_url_.empty()) {
+        // QQ 常见的 SILK 先交给网关转码。只接受网关返回的下载地址，不读取任意本地路径。
+        nlohmann::json req{{onebot_keys::kFile, ref.file}, {onebot_keys::kOutFormat, "mp3"}};
+        const auto resp = http_post_json(http_url_ + "/get_record", req.dump(), http_access_token_);
+        if (resp) {
+            if (auto data = parse_action_data(*resp); data && data->is_object()) {
+                auto converted = json_field_str(*data, onebot_keys::kUrl);
+                if (converted.empty()) converted = json_field_str(*data, onebot_keys::kFile);
+                if (converted.rfind("http://", 0) == 0 || converted.rfind("https://", 0) == 0) {
+                    url = converted;
+                    filename = "record.mp3";
+                }
+            }
+        }
+    }
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
         url.clear();
         if (http_url_.empty()) return std::nullopt;

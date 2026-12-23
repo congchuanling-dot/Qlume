@@ -167,7 +167,8 @@ std::optional<std::string> http_post_json(const std::string& url, const std::str
 
 std::optional<std::string> http_request(const std::string& method, const std::string& url,
                                         const std::vector<HttpHeader>& headers,
-                                        const std::string& body, int timeout_ms) {
+                                        const std::string& body, int timeout_ms,
+                                        const HttpOptions& options) {
     UrlParts parts;
     if (!parse_http_url(url, parts)) return std::nullopt;
     const bool is_https = (url.rfind("https://", 0) == 0);
@@ -191,13 +192,19 @@ std::optional<std::string> http_request(const std::string& method, const std::st
                                          is_https ? WINHTTP_FLAG_SECURE : 0));
     if (!request) return std::nullopt;
 
+    if (options.fixed_endpoint) {
+        DWORD flags = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+        if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &flags, sizeof(flags)))
+            return std::nullopt;
+    }
     std::wstring wh;
     for (const auto& h : headers) {
+        if (h.value.find_first_of("\r\n") != std::string::npos) return std::nullopt;
         wh += to_wide(h.name) + L": " + to_wide(h.value) + L"\r\n";
     }
     if (!wh.empty()) {
-        WinHttpAddRequestHeaders(request.get(), wh.c_str(), static_cast<DWORD>(-1L),
-                                 WINHTTP_ADDREQ_FLAG_ADD);
+        if (!WinHttpAddRequestHeaders(request.get(), wh.c_str(), static_cast<DWORD>(-1L),
+                                      WINHTTP_ADDREQ_FLAG_ADD)) return std::nullopt;
     }
 
     const char* body_ptr = body.empty() ? nullptr : body.c_str();
@@ -209,19 +216,30 @@ std::optional<std::string> http_request(const std::string& method, const std::st
 
     DWORD status = 0;
     DWORD status_len = sizeof(status);
-    if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len,
-                            WINHTTP_NO_HEADER_INDEX)) {
-        if (status < 200 || status >= 300) return std::nullopt;
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len,
+                             WINHTTP_NO_HEADER_INDEX) || status < 200 || status >= 300) return std::nullopt;
+    if (options.session_id) {
+        wchar_t value[1024] = {};
+        DWORD length = sizeof(value);
+        if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CUSTOM, L"Mcp-Session-Id",
+                                value, &length, WINHTTP_NO_HEADER_INDEX)) {
+            for (const wchar_t ch : std::wstring(value)) {
+                if (ch < 33 || ch > 126) return std::nullopt;
+                options.session_id->push_back(static_cast<char>(ch));
+            }
+        } else if (GetLastError() != ERROR_WINHTTP_HEADER_NOT_FOUND) return std::nullopt;
     }
-
     std::string out;
     char buf[4096];
     DWORD bytes_read = 0;
-    while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+    for (;;) {
+        if (!WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read)) return std::nullopt;
+        if (!bytes_read) break;
+        if (out.size() + bytes_read > options.max_bytes) return std::nullopt;
         out.append(buf, bytes_read);
     }
-    if (out.empty()) return std::nullopt;
+    if (out.empty() && !options.allow_empty) return std::nullopt;
     return out;
 }
 

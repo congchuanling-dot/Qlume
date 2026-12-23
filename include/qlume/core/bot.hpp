@@ -25,15 +25,19 @@ struct SessionKey {
 
     std::int64_t actor_id = 0;  // 群内按发言者隔离任务和记忆，0 表示旧版公共会话
 
+    std::string topic;  // 只用于记忆、图片缓存，调度仍按会话串行
+
     bool operator==(const SessionKey& other) const {
-        return type == other.type && peer_id == other.peer_id && actor_id == other.actor_id;
+        return type == other.type && peer_id == other.peer_id && actor_id == other.actor_id &&
+               topic == other.topic;
     }
 };
 
 struct SessionKeyHash {
     std::size_t operator()(const SessionKey& key) const {
         return std::hash<int>{}(static_cast<int>(key.type)) ^
-               (std::hash<std::int64_t>{}(key.peer_id) << 1);
+               (std::hash<std::int64_t>{}(key.peer_id) << 1) ^
+               (std::hash<std::int64_t>{}(key.actor_id) << 2) ^ std::hash<std::string>{}(key.topic);
     }
 };
 
@@ -100,7 +104,7 @@ public:
 
     BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads = 2,
               int incomplete_wait_ms = 2000, int incomplete_max_wait_ms = 6000,
-              int typing_extend_ms = 5500, int typing_max_ms = 20000);
+              int typing_extend_ms = 5500, int typing_max_ms = 20000, int followup_seconds = 25);
     ~BotEngine();
 
     BotEngine(const BotEngine&) = delete;
@@ -154,6 +158,7 @@ private:
     int incomplete_max_wait_ms_;
     int typing_extend_ms_;
     int typing_max_ms_;
+    int followup_seconds_;
 
     mutable std::mutex mutex_;      // mutable：供 const 方法加锁
     std::condition_variable cv_;       // 调度线程等待

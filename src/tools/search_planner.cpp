@@ -531,10 +531,26 @@ std::string build_evidence_pack(const std::vector<SearchResult>& results, int ma
     std::string out =
         "【实时联网证据包（已为你检索；回答时请引用对应编号如 [1]，不要编造证据外的信息；"
         "若信息已足够无需再调用 web_search）】\n";
+    std::set<std::string> hosts, links;
     std::vector<std::string> kept_snippets;
+    int full_texts = 0;
     int id = 0;
     for (const auto& r : results) {
         if (out.size() >= limit) break;
+        // 不把同一链接的镜像摘要或重复抓取当成二次验证。
+        auto url = trim_whitespace(r.url);
+        std::string host;
+        if (!url.empty()) {
+            if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) continue;
+            const auto start = url.find("://") + 3;
+            host = to_lower(url.substr(start, url.find_first_of("/?#:", start) - start));
+            if (host.rfind("www.", 0) == 0) host.erase(0, 4);
+            if (host.empty() || url.find_first_of("\r\n\t @") != std::string::npos) continue;
+            const auto path = url.find_first_of("/?#", start);
+            const auto canonical = host + (path == std::string::npos ? "" :
+                url.substr(path, url.find('#', path) - path));
+            if (!links.insert(canonical).second) continue;
+        }
         std::string snippet = trim_whitespace(r.snippet);
         std::string content = trim_whitespace(r.content);
         const std::string compare_text = !snippet.empty() ? snippet : content;
@@ -567,9 +583,16 @@ std::string build_evidence_pack(const std::vector<SearchResult>& results, int ma
             --id;
             break;
         }
+        if (!host.empty() && (!snippet.empty() || !content.empty())) hosts.insert(host);
+        if (!content.empty()) ++full_texts;
         out += card;
     }
-    return id > 0 ? out : std::string{};
+    if (!id) return {};
+    const auto coverage = "【来源检查】有效主机 " + std::to_string(hosts.size()) +
+        " 个，带正文节选 " + std::to_string(full_texts) + " 条。" +
+        (hosts.size() < 2 ? "不足以交叉验证，明确标注未核实。"
+                          : "不同主机可能转载同一消息。逐项比对原文、日期与出处，冲突并列。");
+    return coverage + "\n" + out;
 }
 
 }  // namespace qlume

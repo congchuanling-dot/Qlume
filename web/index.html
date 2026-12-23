@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+  <title>Qlume · 运行概览</title>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#overview"><img src="/mark.svg" width="36" height="36" alt="">Qlume</a>
+      <nav aria-label="管理菜单">
+        <a href="#overview">运行概览</a><a href="#traces">请求追踪</a>
+        <a href="#work">任务与知识</a><a href="#control">服务管理</a>
+      </nav>
+      <span id="health" class="badge">正在连接</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <div><p class="eyebrow">QLUME / LOCAL CONSOLE</p><h1>运行概览</h1></div>
+      <div class="sync"><span id="updated"></span><button id="refresh" type="button">刷新</button></div>
+    </div>
+    <aside role="alert" hidden></aside>
+    <section id="overview">
+      <div class="metrics" id="stats"></div>
+      <div class="columns">
+        <article>
+          <div class="caption"><h2>响应耗时</h2><span>最近 40 次 · 秒</span></div>
+          <canvas id="chart" height="226" aria-label="最近请求耗时折线图"></canvas>
+        </article>
+        <article>
+          <div class="caption"><h2>模型路由</h2><span>请求数</span></div>
+          <div id="routes"></div>
+        </article>
+      </div>
+      <article>
+        <div class="caption"><h2>最近请求</h2><a href="#traces">查看全部 →</a></div>
+        <div id="recent" class="scroll"></div>
+      </article>
+    </section>
+    <section id="traces" hidden>
+      <article>
+        <div class="caption"><h2>处理明细</h2>
+          <select id="filter" aria-label="筛选请求">
+            <option value="all">全部请求</option><option value="errors">仅看异常</option>
+            <option value="tools">使用过工具</option><option value="group">群聊</option>
+          </select>
+        </div>
+        <p>最近 200 次请求，耗时单位为毫秒。首字从收到消息起算，模型和发送可能重叠。</p>
+        <div id="requests" class="scroll"></div>
+      </article>
+    </section>
+    <section id="work" hidden>
+      <article><div class="caption"><h2>定时提醒</h2><span>按到期时间 · 最多 100 条</span></div>
+        <div class="scroll" id="tasks"></div>
+      </article>
+      <article><div class="caption"><h2>个人知识库</h2><span>最近 100 条 · 仅展示摘录</span></div>
+        <div class="scroll" id="notes"></div>
+      </article>
+    </section>
+    <section id="control" hidden>
+      <div class="columns">
+        <article><h2>服务开关</h2>
+          <p>暂停状态会保留到重启后。恢复时仍遵守配置文件中的权限和模型设置。</p>
+          <div id="switches"></div>
+        </article>
+        <article><h2>模型与扩展</h2><p>打开管理台时读取配置。修改配置后重启对应服务。</p>
+          <div id="models"></div>
+        </article>
+      </div>
+    </section>
+    <footer><span id="storage"></span><span>本机管理 · 每 5 秒更新</span></footer>
+  </main>
+  <dialog><h2 id="confirm-title">确认操作</h2><p id="confirm-text"></p>
+    <form method="dialog"><button value="cancel">返回</button><button class="danger" value="yes">确认</button></form>
+  </dialog>
+</body>
+</html>

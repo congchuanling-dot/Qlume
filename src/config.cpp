@@ -229,6 +229,47 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.persona_path =
             j.value(config_keys::kPersonaPath, std::string{"config/persona.md"});
         cfg.data_dir = j.value(config_keys::kDataDir, std::string{"data"});
+        if (j.contains(config_keys::kFeatures)) {
+            using namespace config_keys;
+            const auto& node = j.at(kFeatures);
+            auto& f = cfg.features;
+            auto route = [&](const char* name) {
+                const auto v = node.value(name, nlohmann::json::object());
+                AiConfig model = cfg.ai;
+                model.model = v.value(kModel, std::string{});
+                model.api_base = v.value(kApiBase, cfg.ai.api_base);
+                // 不把主密钥自动传给不同的服务。
+                model.api_key_env = v.value(kApiKeyEnv,
+                    model.api_base == cfg.ai.api_base ? cfg.ai.api_key_env : std::string{});
+                model.timeout_ms = v.value(kTimeoutMs, cfg.ai.timeout_ms);
+                model.max_retries = 0;
+                return model;
+            };
+            f.fast = route(kFast);
+            f.vision = route(kVision);
+            f.embedding = route(kEmbedding);
+            if (!f.embedding.model.empty() && !node.at(kEmbedding).contains(kTimeoutMs))
+                f.embedding.timeout_ms = 2500;
+            f.parallel_tools = node.value(kParallelTools, 3);
+            f.followup_seconds = node.value(kFollowupSeconds, 25);
+            f.disabled_tools = node.value(kDisabledTools, std::vector<std::string>{});
+            f.owner_only = node.value(kOwnerOnly, std::vector<std::string>{});
+            f.group_denied = node.value(kGroupDenied, decltype(f.group_denied){});
+            const auto media = node.value(kMedia, nlohmann::json::object());
+            f.media.api_base = media.value(kApiBase, std::string{});
+            f.media.api_key_env = media.value(kApiKeyEnv, std::string{});
+            f.media.asr_model = media.value(kAsrModel, std::string{});
+            f.media.tts_model = media.value(kTtsModel, std::string{});
+            f.media.image_model = media.value(kImageModel, std::string{});
+            f.media.voice = media.value(kVoice, f.media.voice);
+            f.media.timeout_ms = media.value(kTimeoutMs, f.media.timeout_ms);
+            f.media.allow_guest = media.value(kAllowGuest, false);
+            const auto mcp = node.value(kMcp, nlohmann::json::object());
+            f.mcp.url = mcp.value(kUrl, std::string{});
+            f.mcp.api_key_env = mcp.value(kApiKeyEnv, std::string{});
+            f.mcp.timeout_ms = mcp.value(kTimeoutMs, f.mcp.timeout_ms);
+            f.mcp.tools = mcp.value(kTools, std::vector<std::string>{});
+        }
         return cfg;
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;
@@ -239,6 +280,30 @@ std::string validate_config(const AppConfig& cfg) {
     if (cfg.onebot.ws_url.empty()) return "onebot.ws_url 不能为空";
     if (cfg.onebot.access_token.empty()) return "onebot.access_token 不能为空";
     if (cfg.ai.api_base.empty()) return "ai.api_base 不能为空";
+    const auto& f = cfg.features;
+    if (f.parallel_tools < 1 || f.parallel_tools > 6) return "parallel_tools 应在 1 到 6 之间";
+    if (f.followup_seconds < 0 || f.followup_seconds > 180) return "followup_seconds 应在 0 到 180 之间";
+    auto safe_url = [](const std::string& u) {
+        if (u.find_first_of("@\r\n\t #") != std::string::npos) return false;
+        return u.rfind("https://", 0) == 0 || u.rfind("http://127.0.0.1:", 0) == 0 ||
+               u.rfind("http://localhost:", 0) == 0;
+    };
+    for (const auto* route : {&f.fast, &f.vision, &f.embedding}) {
+        if (!route->model.empty() && (!safe_url(route->api_base) || route->api_key_env.empty() ||
+            route->timeout_ms < 1000 || route->timeout_ms > 120000)) return "请检查分流模型配置";
+    }
+    if (!f.media.image_model.empty() || !f.media.tts_model.empty() || !f.media.asr_model.empty()) {
+        if (!safe_url(f.media.api_base) || f.media.timeout_ms < 1000 || f.media.timeout_ms > 90000 ||
+            f.media.asr_model.find_first_of("\r\n") != std::string::npos)
+            return "请检查 media 地址、模型和超时";
+    }
+    if (!f.mcp.tools.empty() && (!safe_url(f.mcp.url) || f.mcp.tools.size() > 16 ||
+        f.mcp.timeout_ms < 1000 || f.mcp.timeout_ms > 15000)) return "请检查 MCP 配置";
+    for (const auto& tool : f.mcp.tools) {
+        if (tool.empty() || tool.size() > 60 || tool.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+            return "MCP 工具名无效";
+    }
     if (cfg.ai.model.empty()) return "ai.model 不能为空";
     return "";
 }

@@ -1,0 +1,106 @@
+* { box-sizing: border-box }
+:root { color-scheme: light; --ink: #18332f; --muted: #627670; --green: #146855; --line: #e3eae6; --lime: #c5f282 }
+body { margin: 0; font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--ink); background: #f4f6f3; font-variant-numeric: tabular-nums }
+.wrap { width: min(1184px, 92%); margin: auto }
+header { background: white; border-bottom: 1px solid var(--line) }
+.bar, .brand, nav, .intro, .caption, .sync, footer, .item, dialog form { display: flex; align-items: center; gap: 16px }
+.bar { min-height: 74px; gap: 52px }
+.brand { gap: 10px; font-size: 24px; letter-spacing: -1px; font-weight: 700; color: var(--ink) }
+a { color: var(--green); text-decoration: none; font-weight: 600 }
+nav { gap: 32px }
+nav a { color: var(--muted); padding: 26px 0 24px; border-bottom: 3px solid transparent }
+nav a.active { color: var(--green); border-color: var(--green) }
+nav a:hover { color: var(--ink) }
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 18px; font-size: 12px; background: #f0f2f1; color: #4e615c; white-space: nowrap }
+.badge:before { content: ""; background: currentColor; width: 6px; height: 6px; border-radius: 50% }
+.good { color: #11614d; background: #e6f6ed }
+.bad, aside { background: #ffede4; color: #9e3a14 }
+#health { margin-left: auto }
+.intro, .caption, footer, .item { justify-content: space-between }
+.intro { margin: 36px 0 22px }
+h1, h2, p { margin: 0 }
+h1 { font-size: 29px; letter-spacing: -.5px }
+h2 { font-size: 17px; line-height: 1.5 }
+.eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 1.8px; color: var(--green) }
+p, footer, .caption span, .sync, .label, .empty { font-size: 13px; color: var(--muted) }
+button, select { background: white; color: var(--ink); border: 1px solid #cfdad5; border-radius: 9px; font: inherit; font-size: 13px; cursor: pointer; padding: 7px 16px }
+button:hover { background: #eef6f2 }
+button:disabled { opacity: .5 }
+button.danger { color: white; background: #ab3d25; border-color: #ab3d25 }
+.metrics, .columns { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 18px }
+.columns { grid-template-columns: minmax(0,1.85fr) minmax(0,1fr) }
+article, .metric, aside, dialog { min-width: 0; border-radius: 18px; background: white; border: 1px solid var(--line); padding: 24px; margin-bottom: 18px; box-shadow: 0 2px 3px #26393003 }
+aside { background: #ffede4; border: 0 }
+.metric { padding: 20px 24px }
+.metric strong { font-size: 34px; display: block; font-weight: 600; letter-spacing: -1px; margin: 6px 0 2px }
+.metric small { font-weight: 400; font-size: 16px; letter-spacing: 0; margin-left: 5px }
+.metric:first-child { background: #12483f; border-color: #12483f; color: white }
+.metric:first-child .label { color: #d0e6da }
+.metric:first-child p { color: var(--lime) }
+.caption { margin-bottom: 16px }
+canvas { width: 100%; height: 226px; display: block }
+.route { margin-top: 9px }
+meter { width: 100%; height: 14px; display: block; border: 0; margin: 4px 0 }
+meter::-webkit-meter-bar { border: none; background: #edf1ee }
+meter::-webkit-meter-optimum-value { background: #338672; border-radius: 6px }
+.route:nth-child(2) meter::-webkit-meter-optimum-value { background: #99bd5c }
+.scroll { overflow: auto }
+table { width: 100%; border-spacing: 0; text-align: left; font-size: 13px; white-space: nowrap }
+th, td { padding: 13px 12px; border-bottom: 1px solid #edf1ee }
+th { color: var(--muted); font-weight: 500; background: #f6f8f6 }
+th:first-child { border-radius: 8px 0 0 8px }
+th:last-child { border-radius: 0 8px 8px 0 }
+tr:last-child td { border: 0 }
+tr:hover td { background: #fafcfb }
+td.wraptext { min-width: 170px; max-width: 420px; white-space: normal; overflow-wrap: anywhere }
+#control p, #traces p { margin: 9px 0 20px }
+#control .item { border-top: 1px solid var(--line); padding: 14px 0; min-height: 54px }
+.item small { display: block; color: var(--muted) }
+.item b { max-width: 65%; text-align: right; overflow-wrap: anywhere }
+button[role=switch] { width: 42px; height: 24px; flex-shrink: 0; padding: 3px; border-radius: 18px; border: none; background: #bdcac5 }
+button[role=switch]:after { content: ""; background: white; display: block; width: 18px; height: 18px; border-radius: 100% }
+button[aria-checked=true] { background: var(--green) }
+button[aria-checked=true]:after { margin-left: auto }
+.empty { padding: 45px 0; text-align: center }
+footer { padding: 6px 0 38px }
+dialog { width: min(90%,400px); margin: auto; color: var(--ink) }
+dialog p { margin: 16px 0 22px }
+dialog form { justify-content: flex-end }
+dialog::backdrop { background: #102e2760 }
+@media(max-width: 840px) {
+    .bar { gap: 0; padding-top: 14px; flex-wrap: wrap }
+    nav { order: 3; width: 100%; justify-content: space-between; gap: 6px }
+    nav a { padding: 16px 0 10px; font-size: 13px }
+    .metrics { grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px }
+    .columns { display: block }
+    .metric, article { border-radius: 14px; padding: 17px; margin-bottom: 12px }
+    .metric { margin: 0; padding: 14px }
+    .metric strong { font-size: 28px }
+    .intro { margin: 20px 0 14px }
+    h1 { font-size: 24px }
+    .sync, footer { gap: 5px; flex-direction: column-reverse; align-items: flex-end }
+    .sync span, .metric p { font-size: 11px }
+    footer { align-items: flex-start }
+}
+@media(min-width: 841px) {
+    #overview .columns article:first-child { display: flex; flex-direction: column }
+    canvas { flex: 1 1 226px; min-height: 226px }
+}
+@media(max-width: 620px) {
+    #recent :is(td,th):is(:nth-child(2),:nth-child(4),:nth-child(5)) { display: none }
+    #recent :is(td,th) { padding: 10px 3px; font-size: 12px }
+    #recent .badge { padding: 3px 6px }
+    #traces table, #work table, tbody { width: 100% }
+    :is(#traces,#work) thead { display: none }
+    :is(#traces,#work) tr {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px;
+        border-top: 1px solid var(--line); padding: 16px 0
+    }
+    :is(#traces,#work) td {
+        padding: 0; border: 0; white-space: normal; min-width: 0;
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 8px; overflow-wrap: anywhere
+    }
+    :is(#traces,#work) td:before { content: attr(data-label); color: var(--muted); font-size: 12px; flex-shrink: 0 }
+    #work td, #traces td:last-child { grid-column: 1 / -1 }
+}

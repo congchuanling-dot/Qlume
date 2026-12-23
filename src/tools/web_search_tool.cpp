@@ -1570,6 +1570,7 @@ void WebSearchClient::register_tools(ToolRegistry& registry, const AppConfig* op
     if (!available()) return;
     ToolSpec spec;
     spec.name = "web_search";
+    spec.parallel_read = true;
     spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "联网搜索互联网获取最新信息（多源并发聚合：SearXNG/360网页/360资讯/B站/热榜，"

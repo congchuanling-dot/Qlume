@@ -34,6 +34,7 @@ add_library(qlume_util STATIC
     src/util/http_utils.cpp
     src/util/process_utils.cpp
     src/util/validation_utils.cpp
+    src/core/intent.cpp
     src/core/policy.cpp
     src/core/backfill.cpp
     src/core/loop_guard.cpp
@@ -45,6 +46,23 @@ target_include_directories(qlume_util PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_link_libraries(qlume_util PUBLIC winhttp)
+
+# 共享实现只编译一次。应用层负责装配，工具只依赖核心接口。
+add_library(qlume_core STATIC
+    src/config.cpp
+    src/persona.cpp
+    src/core/onebot.cpp
+    src/core/bot.cpp
+    src/core/agent.cpp
+    src/core/group_store.cpp
+    src/core/memory.cpp
+    src/core/activity.cpp
+    src/core/commands.cpp
+    src/net/onebot_client.cpp
+    src/net/ai.cpp
+    src/net/extensions.cpp
+)
+target_link_libraries(qlume_core PUBLIC qlume_util qlume_sqlite ws2_32)
 
 # Agent 工具包：具体工具实现与统一注册入口（依赖 core 领域模型与 util）
 add_library(qlume_tools STATIC
@@ -61,78 +79,20 @@ target_include_directories(qlume_tools PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(qlume_tools PUBLIC qlume_util qlume_sqlite ws2_32)
+target_link_libraries(qlume_tools PUBLIC qlume_core)
 
-# 网络使用 Windows 原生 WinHTTP（winhttp.lib），无需第三方网络库
-add_executable(qlume
-    src/main.cpp
-    src/conversation.cpp
-    src/config.cpp
-    src/persona.cpp
-    src/core/onebot.cpp
-    src/core/bot.cpp
-    src/core/agent.cpp
-    src/core/group_store.cpp
-    src/core/memory.cpp
-    src/net/onebot_client.cpp
-    src/net/ai.cpp
-)
+add_executable(qlume src/main.cpp src/runtime.cpp src/conversation.cpp)
+target_link_libraries(qlume PRIVATE qlume_tools)
 
-add_executable(test_onebot
-    tests/test_onebot.cpp
-    src/core/onebot.cpp
-)
-
-add_executable(test_bot
-    tests/test_bot.cpp
-    src/core/bot.cpp
-    src/core/onebot.cpp
-)
-
-add_executable(test_memory
-    tests/test_memory.cpp
-    src/core/memory.cpp
-    src/net/ai.cpp
-)
-
-add_executable(test_group_store
-    tests/test_group_store.cpp
-    src/core/group_store.cpp
-    src/core/onebot.cpp
-)
-
-add_executable(test_util
-    tests/test_util.cpp
-)
-
-add_executable(test_agent
-    tests/test_agent.cpp
-    src/core/agent.cpp
-)
-
-add_executable(test_tools
-    tests/test_tools.cpp
-    src/core/agent.cpp
-    src/core/onebot.cpp
-    src/core/group_store.cpp
-    src/config.cpp
-)
-
-foreach(target qlume test_onebot test_bot test_memory test_group_store test_util test_agent test_tools)
-    target_include_directories(${target} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
+enable_testing()
+set(qlume_targets qlume qlume_util qlume_core qlume_tools)
+foreach(name onebot bot memory group_store util agent tools features)
+    add_executable(test_${name} tests/test_${name}.cpp)
+    target_link_libraries(test_${name} PRIVATE qlume_tools)
+    add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    list(APPEND qlume_targets test_${name})
 endforeach()
-
-target_link_libraries(qlume PRIVATE qlume_tools winhttp ws2_32 qlume_sqlite qlume_util)
-target_link_libraries(test_onebot PRIVATE qlume_util)
-target_link_libraries(test_bot PRIVATE qlume_util)
-target_link_libraries(test_memory PRIVATE winhttp qlume_sqlite qlume_util)
-target_link_libraries(test_group_store PRIVATE qlume_sqlite qlume_util)
-target_link_libraries(test_util PRIVATE qlume_util winhttp)
-target_link_libraries(test_agent PRIVATE qlume_util)
-target_link_libraries(test_tools PRIVATE qlume_tools)
 
 # 语言服务默认从源文件目录向上找 compile_commands.json，复制一份到项目根目录
 add_custom_target(compile_commands ALL
@@ -146,17 +106,11 @@ if(MSVC)
     # 已配置过的构建目录可能仍缓存旧版 CMake 加入的默认警告级别。
     string(REGEX REPLACE "/W3( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
-    foreach(target qlume qlume_util qlume_tools test_onebot test_bot test_memory test_group_store test_util test_agent test_tools)
+    foreach(target ${qlume_targets})
         target_compile_options(${target} PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
     endforeach()
 else()
-    foreach(target qlume qlume_util qlume_tools test_onebot test_bot test_memory test_group_store test_util test_agent test_tools)
+    foreach(target ${qlume_targets})
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()
-
-enable_testing()
-foreach(test_name onebot bot memory group_store util agent tools)
-    add_test(NAME ${test_name} COMMAND test_${test_name})
-    set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-endforeach()

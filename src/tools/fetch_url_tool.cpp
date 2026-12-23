@@ -681,6 +681,7 @@ std::string FetchUrlClient::fetch(const std::string& url) const {
 void FetchUrlClient::register_tools(ToolRegistry& registry) const {
     ToolSpec spec;
     spec.name = "fetch_url";
+    spec.parallel_read = true;
     spec.allow_guest = true;   // 当前内置工具对所有可交互用户开放
     spec.description =
         "抓取公网网页并提取可读文本。仅支持 http/https 公网地址，禁止内网/本机；"

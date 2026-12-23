@@ -1015,18 +1015,17 @@ void test_builtin_registration() {
     assert(contains(names, "reposcope"));
     assert(contains(names, "biliscope"));
 
-    // 当前内置工具对所有可交互用户（含 guest）开放，不按 owner 身份限制
+    // 访客不能调用本地仓库和登录态工具
     ToolContext guest;
     guest.group_id = 1001;
     guest.user_id = 3003;
     guest.role = SenderRole::kGuest;
-    assert(reg.specs_for(guest).size() == 5);
-    // 用离线可判定的错误输入确认这些工具对 guest 不再返回“权限不足”
-    assert(!contains(reg.execute("reposcope", R"({"command":"push"})", guest), "权限不足"));
+    assert(reg.specs_for(guest).size() == 3);
+    assert(contains(reg.execute("reposcope", R"({"command":"push"})", guest), "权限不足"));
     assert(!contains(reg.execute("fetch_url", R"({"url":"http://127.0.0.1:3000/"})", guest),
                     "权限不足"));
     assert(!contains(reg.execute("web_search", R"({"query":""})", guest), "权限不足"));
-    assert(!contains(reg.execute("biliscope", R"({"command":"login"})", guest), "权限不足"));
+    assert(contains(reg.execute("biliscope", R"({"command":"login"})", guest), "权限不足"));
     const auto hist = reg.execute("search_group_history", R"({"query":"天气"})", guest);
     assert(!contains(hist, "权限不足"));
 

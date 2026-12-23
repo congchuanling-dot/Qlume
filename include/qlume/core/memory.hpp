@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "qlume/core/bot.hpp"
+#include "qlume/core/intent.hpp"
 #include "qlume/net/ai.hpp"
 
 struct sqlite3;   // 前置声明，避免头文件引入 sqlite3.h
@@ -50,14 +52,20 @@ public:
     // ---- 长期记忆（scope 为空或 "private" 表示私聊；群聊使用 "group:<群号>"） ----
     std::vector<MemoryFact> snapshot(std::int64_t user_id,
                                      const std::string& scope = "private") const;
+    using Embed = std::function<std::vector<std::vector<float>>(const std::vector<std::string>&)>;
     std::vector<MemoryFact> retrieve(std::int64_t user_id, const std::string& query, int top_k,
-                                     const std::string& scope = "private");
+                                     const std::string& scope = "private", const Embed& embed = {});
     void add_fact(std::int64_t user_id, MemoryFact fact,
                   const std::string& scope = "private");
     void update_fact(std::int64_t user_id, std::int64_t id, const std::string& content,
                      const std::string& scope = "private");
     void delete_fact(std::int64_t user_id, std::int64_t id,
                      const std::string& scope = "private");
+
+    // id 为 0 新增，非零时空内容删除，否则纠正并锁定为人工记忆。
+    bool edit_fact(std::int64_t user_id, const std::string& scope, std::int64_t id,
+                   const std::string& content);
+    static std::string fact_scope(const SessionKey& key);
 
     // ---- 对话编排（LLM 记忆处理的内聚入口） ----
     // 组装一次完整请求：persona + 群上下文 + 长期记忆 + 滚动摘要 + 近期历史 + 当前消息
@@ -66,7 +74,8 @@ public:
     std::vector<ChatMessage> build_prompt(std::int64_t user_id, const SessionKey& key,
                                           const std::string& persona, const std::string& text,
                                           const std::vector<std::string>& image_urls,
-                                          const std::string& group_context);
+                                          const std::string& group_context,
+                                          const Embed& embed = {});
     // 记录本轮对话，并在滑窗溢出时用 LLM 做滚动总结 + 长期记忆巩固
     void record_and_consolidate(AiClient& ai, const SessionKey& key, std::int64_t user_id,
                                 const std::string& user_text, const std::string& reply);
@@ -106,6 +115,10 @@ private:
     std::unordered_map<SessionKey, SessionMemory, SessionKeyHash> sessions_;
     // key = "<user_id>|<scope>"
     std::unordered_map<std::string, std::vector<MemoryFact>> facts_;
+    std::unordered_map<std::int64_t, TextVector> vectors_;
+    std::unordered_map<std::int64_t, std::vector<float>> dense_;
+    std::vector<float> encode_query(const std::string& key, const std::string& query,
+                                    const Embed& embed);
     std::int64_t next_fact_id_ = 1;
 };
 

@@ -7,6 +7,7 @@
 namespace qlume {
 
 // 注册 search_group_history 工具：只在当前群范围内检索 SQLite 群消息历史
-void register_group_history_tool(ToolRegistry& registry, const GroupStore& store);
+void register_group_history_tool(ToolRegistry& registry, const GroupStore& store,
+                                 const std::vector<std::int64_t>& ignored = {});
 
 }  // namespace qlume

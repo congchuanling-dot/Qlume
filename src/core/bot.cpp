@@ -1,4 +1,5 @@
 #include "qlume/core/bot.hpp"
+#include "qlume/core/intent.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -81,14 +82,15 @@ bool apply_typing_signal(std::chrono::steady_clock::time_point now,
 
 BotEngine::BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads,
                      int incomplete_wait_ms, int incomplete_max_wait_ms,
-                     int typing_extend_ms, int typing_max_ms)
+                     int typing_extend_ms, int typing_max_ms, int followup_seconds)
     : debounce_ms_(std::max(0, debounce_ms)),
       debounce_max_ms_(std::max(std::max(0, debounce_ms), debounce_max_ms)),
       incomplete_wait_ms_(std::max(0, incomplete_wait_ms)),
       incomplete_max_wait_ms_(std::max(std::max(0, incomplete_wait_ms),
                                         incomplete_max_wait_ms)),
       typing_extend_ms_(std::max(0, typing_extend_ms)),
-      typing_max_ms_(std::max(std::max(0, typing_extend_ms), typing_max_ms)) {
+      typing_max_ms_(std::max(std::max(0, typing_extend_ms), typing_max_ms)),
+      followup_seconds_(followup_seconds) {
     if (worker_threads < 1) worker_threads = 1;
     running_ = true;
     scheduler_ = std::thread([this] { scheduler_loop(); });
@@ -130,7 +132,7 @@ void BotEngine::mark_answered(const SessionKey& key) {
         if (it->second <= now) it = answered_.erase(it);
         else ++it;
     }
-    answered_[key] = now + std::chrono::seconds(25);
+    answered_[key] = now + std::chrono::seconds(followup_seconds_);
 }
 
 bool BotEngine::is_followup(const IncomingMessage& msg) {
@@ -139,10 +141,11 @@ bool BotEngine::is_followup(const IncomingMessage& msg) {
     for (const auto& segment : msg.segments) {
         if (segment.type == SegmentType::kAt) return false;
     }
-    const auto text = trim_whitespace(msg.text);
-    if (text != "继续" && text != "然后呢" && text != "然后呢？" &&
-        text != "为什么" && text != "为什么？" && text != "展开说说") return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (intervention(msg.text) != Intervention::kNone) {
+        return pending_.count(session_key(msg)) || active_.count(session_key(msg));
+    }
+    if (!natural_followup(msg.text)) return false;
     auto it = answered_.find(session_key(msg));
     return it != answered_.end() && it->second > Clock::now();
 }
@@ -158,10 +161,14 @@ void BotEngine::recall(const RecallNotice& notice) {
         return std::find(ids.begin(), ids.end(), notice.message_id) != ids.end();
     };
     for (auto it = pending_.begin(); it != pending_.end();) {
-        const auto& info = it->second.entries.front().info;
-        if (matches(it->first) && (contains(info.message_ids) || contains(info.quote_ids))) {
-            it = pending_.erase(it);
-        } else ++it;
+        auto& entries = it->second.entries;
+        if (matches(it->first)) {
+            entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& e) {
+                return contains(e.info.message_ids) || contains(e.info.quote_ids);
+            }), entries.end());
+        }
+        if (entries.empty()) it = pending_.erase(it);
+        else ++it;
     }
     for (auto& [key, task] : active_) {
         if (matches(key) && contains(task.ids)) task.cancelled->store(true);
@@ -183,15 +190,29 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!running_) return;
+    if (!trigger && (msg.quoted_message_id || std::any_of(msg.segments.begin(), msg.segments.end(),
+            [](const auto& segment) { return segment.type == SegmentType::kAt; }))) return;
+    const auto action = intervention(msg.text);
+    if (trigger && action != Intervention::kNone) {
+        pending_.erase(key);
+        answered_.erase(key);
+        auto active = active_.find(key);
+        if (active != active_.end()) active->second.cancelled->store(true);
+        cv_.notify_one();
+        if (action == Intervention::kStop) return;
+    }
+    // 显式命令独立排队，不能把跟在命令后的聊天当成参数。
+    auto command = [](const auto& text) {
+        const auto t = trim_whitespace(text);
+        return t.rfind("/", 0) == 0 || t.find("后提醒我") != std::string::npos;
+    };
     // 1) 如果该会话中已有这个人的待处理条目，则并入作为补充发言。
     //    这样 @ 之后同一人继续发消息（不 @ 也算）可以续接同一轮提问。
     auto pit = pending_.find(key);
     if (pit != pending_.end()) {
-        PendingEntry* target = nullptr;
-        for (auto& entry : pit->second.entries) {
-            if (entry.info.sender_id == msg.sender_id) target = &entry;
-        }
-        if (target != nullptr) {
+        auto* target = &pit->second.entries.back();
+        if (target->info.sender_id == msg.sender_id && !command(msg.text) &&
+            !command(target->info.trigger_text)) {
             auto& info = target->info;
             if (info.message_ids.size() >= 32 || info.text.size() + msg.text.size() > 65536) {
                 std::cerr << "[bot] 补充消息超出单轮上限\n";
@@ -230,7 +251,8 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     if (!trigger) return;
 
     // 3) 创建新的触发条目
-    if (pending_.size() + busy_.size() >= 256) {
+    if ((pit != pending_.end() && pit->second.entries.size() >= 16) ||
+        pending_.size() + busy_.size() >= 256) {
         std::cerr << "[bot] 队列已满\n";
         return;
     }
@@ -251,7 +273,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     entry.started_at = now;
     entry.last_at = now;
     entry.awaiting_more = entry_incomplete(entry.info);
-    entry.ready_now = false;
+    entry.ready_now = command(msg.text);
     pending_[key].entries.push_back(std::move(entry));
     cv_.notify_one();
 }
@@ -353,7 +375,10 @@ void BotEngine::scheduler_loop() {
             queue_.push_back(std::move(task));
             busy_.insert(it->first);
             dispatched = true;
-            it = pending_.erase(it);
+            auto& entries = it->second.entries;
+            entries.erase(entries.begin());
+            if (entries.empty()) it = pending_.erase(it);
+            else ++it;
         }
 
         if (dispatched) {
@@ -365,10 +390,7 @@ void BotEngine::scheduler_loop() {
         auto next = Clock::time_point::max();
         for (const auto& kv : pending_) {
             if (busy_.count(kv.first) != 0) continue;
-            for (const auto& e : kv.second.entries) {
-                const auto d = deadline_of(e);
-                if (d < next) next = d;
-            }
+            next = std::min(next, deadline_of(kv.second.entries.front()));
         }
         if (next == Clock::time_point::max()) {
             cv_.wait(lock);   // 无待处理条目，等新消息

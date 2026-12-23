@@ -118,7 +118,40 @@ struct ExtractToolConfig {
 };
 
 // 全部成员默认构造即“空”，加载失败时用 std::optional 表达“无配置”
+// 可选扩展只有显式配置后才向外部服务发送数据。
+struct MediaConfig {
+    std::string api_base;
+    std::string api_key_env;
+    std::string asr_model;
+    std::string tts_model;
+    std::string image_model;
+    std::string voice = "alloy";
+    int timeout_ms = 20000;
+    bool allow_guest = false;
+};
+
+struct McpConfig {
+    std::string url;
+    std::string api_key_env;
+    std::vector<std::string> tools;
+    int timeout_ms = 5000;
+};
+
+struct FeatureConfig {
+    AiConfig fast;
+    AiConfig vision;
+    AiConfig embedding;
+    MediaConfig media;
+    McpConfig mcp;
+    int parallel_tools = 3;
+    int followup_seconds = 25;
+    std::vector<std::string> disabled_tools;
+    std::vector<std::string> owner_only;
+    std::map<std::string, std::vector<std::string>> group_denied;
+};
+
 struct AppConfig {
+    FeatureConfig features;
     OnebotConfig onebot;
     AiConfig ai;
     int debounce_ms = 1000;
@@ -158,7 +191,7 @@ struct AppConfig {
     int max_image_bytes = 4 * 1024 * 1024;
     // 按群覆盖：group_id -> GroupConfig
     std::map<std::int64_t, GroupConfig> groups;
-    // 权限与白名单：owner/full_access 区分保留给后续敏感功能；当前内置工具对 guest 也开放
+    // 权限与白名单：工具有独立角色限制
     std::vector<std::int64_t> owner_qq;
     std::vector<std::int64_t> full_access_qq;
     std::vector<std::int64_t> allowed_groups;   // 非空时只处理这些群

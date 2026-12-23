@@ -69,6 +69,7 @@ public:
                           int timeout_ms = 10000);
     bool send_group_msg(std::int64_t group_id, const std::vector<ReplySegment>& segments,
                         int timeout_ms = 10000);
+    bool connected();
     bool send_raw(const std::string& text);
 
     // 下载图片（file 为 image 段的 file 标识或 url）并转成 base64 data URL；失败返回 nullopt

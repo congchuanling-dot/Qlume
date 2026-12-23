@@ -39,10 +39,19 @@ std::optional<std::string> http_get_bytes(const std::string& url, std::size_t ma
 std::optional<std::string> http_post_json(const std::string& url, const std::string& body,
                                           const std::string& token);
 
+// 配置式服务使用固定端点，不跟随重定向。可取回 MCP 会话头。
+struct HttpOptions {
+    std::size_t max_bytes = 16 * 1024 * 1024;
+    bool fixed_endpoint = false;
+    bool allow_empty = false;
+    std::string* session_id = nullptr;
+};
+
 // 通用 WinHTTP 请求：支持自定义方法/请求头/请求体与超时；仅 2xx 视为成功
 std::optional<std::string> http_request(const std::string& method, const std::string& url,
                                         const std::vector<HttpHeader>& headers,
-                                        const std::string& body, int timeout_ms = 10000);
+                                        const std::string& body, int timeout_ms = 10000,
+                                        const HttpOptions& options = {});
 
 // URL 查询参数编码（RFC 3986 非保留字符原样保留，其余 %XX）
 std::string url_encode(std::string_view text);

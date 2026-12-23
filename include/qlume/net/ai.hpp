@@ -42,7 +42,9 @@ struct ToolSpec {
     std::string name;
     std::string description;
     nlohmann::json parameters = nlohmann::json::object();   // JSON Schema
-    bool allow_guest = false;   // 非白名单访客是否可用（默认仅 owner/full_access 可用）
+    bool allow_guest = false;
+    bool parallel_read = false;  // 仅无副作用、可重入的工具可并行和复用结果
+    bool owner_only = false;
 };
 
 struct ChatMessage {

@@ -19,7 +19,15 @@ struct ToolContext {
     std::int64_t user_id = 0;    // 当前提问者 QQ
     SenderRole role = SenderRole::kOwner;   // 默认 owner 兼容单测/未指定身份
     bool web_search_prefetched = false;     // 本轮已预检索，禁用重复 web_search
+    int parallel_tools = 3;
+    std::vector<ToolCall> initial_reads;
+    std::vector<std::string> disabled;
+    std::function<bool()> expired;
+    std::function<void(const std::string&, std::int64_t)> observe;
 };
+
+ToolContext make_tool_context(const FeatureConfig& features, std::int64_t group,
+                              std::int64_t user, SenderRole role);
 
 // 工具注册表：统一管理 ToolSpec 与执行函数，供 Agent 循环调用
 class ToolRegistry {
@@ -46,6 +54,14 @@ private:
     std::vector<Entry> entries_;
     std::vector<ToolSpec> specs_;
 };
+
+struct AgentPlan {
+    std::string objectives;
+    std::vector<ToolCall> reads;
+};
+
+// 只接受可见、白名单内的独立检索。模型规划不能直接发起本地或 MCP 操作。
+AgentPlan parse_agent_plan(const std::string& raw, const std::vector<ToolSpec>& visible);
 
 // 单轮模型调用函数（可注入 mock 便于单测）
 using CompletionFn = std::function<std::optional<ChatMessage>(

@@ -10,9 +10,11 @@
 
 namespace qlume {
 
-void register_group_history_tool(ToolRegistry& registry, const GroupStore& store) {
+void register_group_history_tool(ToolRegistry& registry, const GroupStore& store,
+                                 const std::vector<std::int64_t>& ignored) {
     ToolSpec spec;
     spec.name = "search_group_history";
+    spec.parallel_read = true;
     spec.allow_guest = true;   // 只读且按当前群作用域查询，允许普通群友使用
     spec.description =
         "搜索当前 QQ 群的历史消息，按时间倒序返回（最新在前）。"
@@ -33,7 +35,7 @@ void register_group_history_tool(ToolRegistry& registry, const GroupStore& store
         {"required", nlohmann::json::array({search_keys::kQuery})},
     };
 
-    registry.register_tool(spec, [&store](const nlohmann::json& args,
+    registry.register_tool(spec, [&store, ignored](const nlohmann::json& args,
                                           const ToolContext& ctx) -> std::string {
         if (ctx.group_id <= 0) return "search_group_history 只能在群聊中使用";
         const std::string query = json_field_str(args, search_keys::kQuery);
@@ -54,8 +56,11 @@ void register_group_history_tool(ToolRegistry& registry, const GroupStore& store
         days = (std::max)(0, (std::min)(days, 30));
         const std::int64_t since = days > 0 ? now_epoch_seconds() - days * 86400 : 0;
 
-        const auto messages =
+        auto messages =
             store.search_messages(ctx.group_id, query, user_id, since, limit);
+        messages.erase(std::remove_if(messages.begin(), messages.end(), [&](const auto& m) {
+            return std::find(ignored.begin(), ignored.end(), m.user_id) != ignored.end();
+        }), messages.end());
         if (messages.empty()) return "没有在当前群历史中找到匹配「" + query + "」的消息。";
         std::string out = "群历史消息搜索「" + query + "」（共 " +
                           std::to_string(messages.size()) + " 条，最新在前）：\n";

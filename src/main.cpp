@@ -13,20 +13,17 @@
 #include <vector>
 
 #include "qlume/config.hpp"
-#include "qlume/conversation.hpp"
-#include "qlume/core/agent.hpp"
 #include "qlume/core/backfill.hpp"
 #include "qlume/core/bot.hpp"
 #include "qlume/core/group_store.hpp"
 #include "qlume/core/loop_guard.hpp"
-#include "qlume/core/media.hpp"
+#include "qlume/core/intent.hpp"
 #include "qlume/core/memory.hpp"
 #include "qlume/core/onebot.hpp"
 #include "qlume/core/policy.hpp"
 #include "qlume/net/ai.hpp"
 #include "qlume/net/onebot_client.hpp"
-#include "qlume/persona.hpp"
-#include "qlume/tools/builtin_tools.hpp"
+#include "qlume/runtime.hpp"
 #include "qlume/tools/web_search_tool.hpp"
 #include "qlume/util/time_utils.hpp"
 
@@ -171,23 +168,16 @@ int main(int argc, char* argv[]) try {
                   << store.last_error() << '\n';
         return 1;
     }
-    qlume::Persona persona;
-    qlume::StickerLibrary stickers(cfg->stickers_dir,
-                                   static_cast<std::size_t>((std::max)(0, cfg->max_image_bytes)));
+    qlume::ActivityStore activity(resolve_db_path(*cfg));
     qlume::LoopGuard loop_guard(qlume::LoopGuardConfig{
         cfg->loop_guard_window_secs, cfg->loop_guard_max_triggers,
         cfg->loop_guard_max_quote_only, cfg->loop_guard_cooldown_secs});
-    std::vector<std::string> image_roots = cfg->local_image_dirs;
-    if (image_roots.empty()) image_roots.push_back(cfg->data_dir + "/images");
-    // 通用 Agent 工具包：按配置注册 search_group_history / fetch_url / reposcope / biliscope / web_search
-    qlume::ToolRegistry tools;
-    qlume::register_builtin_tools(tools, *cfg, store);
     qlume::BotEngine bot(cfg->debounce_ms, cfg->debounce_max_ms, cfg->worker_threads,
                          cfg->incomplete_wait_ms, cfg->incomplete_max_wait_ms,
-                         cfg->debounce_typing_extend_ms, cfg->debounce_typing_max_ms);
+                         cfg->debounce_typing_extend_ms, cfg->debounce_typing_max_ms,
+                         cfg->features.followup_seconds);
     std::atomic<std::int64_t> self_id{0};   // 机器人自身 QQ，从事件里学到
-    std::atomic<int> media_seq{0};
-    qlume::RecentImages images;
+    qlume::Runtime runtime(*cfg, client, ai, memory, store, activity, bot);
 
     // 异步记忆巩固线程：先发回复，再在后台做摘要 + 长期记忆抽取
     qlume::AiClient memory_ai(cfg->ai.api_base, key_env, cfg->ai.model, cfg->ai.timeout_ms,
@@ -295,58 +285,18 @@ int main(int argc, char* argv[]) try {
 
     bot.set_merge_callback([&](const qlume::MergedMessage& msg) {
         const bool is_group = (msg.key.type == qlume::MessageType::kGroup);
-        const std::int64_t user_id = is_group ? msg.sender_id : msg.key.peer_id;
-        const qlume::SenderRole role =
-            qlume::resolve_sender_role(*cfg, msg.key.type, msg.key.peer_id, user_id);
-        if (role == qlume::SenderRole::kBlocked) return;
-
         // 纯空触发（例如只 @ 没内容且等待超时）不调用 AI
         if (msg.text.empty() && msg.image_urls.empty() && msg.media.empty() &&
             msg.forward_ids.empty() && msg.quoted_message_id == 0) {
             return;
         }
 
-        const auto started = std::chrono::steady_clock::now();
         if (is_group) schedule_group_backfill(msg.key.peer_id);
-        auto input = qlume::prepare_input(*cfg, store, client, msg, self_id.load(),
-                                          stickers, media_seq, memory.window(msg.key));
-        if (msg.expired()) return;
-        const bool new_images = !input.images.empty();
-        if (!new_images && msg.image_urls.empty() && !msg.quoted_message_id &&
-            msg.forward_ids.empty() && msg.media.empty()) {
-            input.images = images.lookup(msg.key, msg.text);
-            if (!input.images.empty()) input.context += "\n附图来自该用户上一轮对话。";
+        if (runtime.process(msg, self_id.load())) {
+            std::lock_guard<std::mutex> lock(mem_mutex);
+            mem_ready = true;
+            mem_cv.notify_one();
         }
-        auto messages = memory.build_prompt(user_id, msg.key, persona.get(input.persona_path),
-                                            msg.text, input.images, input.context);
-        const auto prepared = std::chrono::steady_clock::now();
-        auto delivered = qlume::answer(*cfg, client, ai, tools, role, msg, messages,
-                                       stickers, image_roots);
-        const auto answered = std::chrono::steady_clock::now();
-        if (!delivered.empty() && !msg.cancelled->load()) {
-            bot.mark_answered(msg.key);
-            std::string question = msg.text;
-            if (new_images) {
-                images.remember(msg.key, input.images);
-                question += "\n[图片，内容见本轮回答]";
-            }
-            if (question.empty()) question = "[引用或附件]";
-            memory.record_turns(msg.key, question, delivered);
-            if (!memory.take_evictions(msg.key).empty()) {
-                std::lock_guard<std::mutex> lock(mem_mutex);
-                mem_ready = true;
-                mem_cv.notify_one();
-            }
-        }
-        auto ms = [](auto duration) {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-        };
-        std::cerr << "[latency] debounce=" << msg.debounce_wait_ms
-                  << "ms queue=" << ms(started - msg.received_at) - msg.debounce_wait_ms
-                  << "ms prep=" << ms(prepared - started)
-                  << "ms answer=" << ms(answered - prepared)
-                  << "ms total=" << ms(std::chrono::steady_clock::now() - msg.received_at)
-                  << "ms\n";
     });
 
     client.set_message_callback([&](const std::string& json_text) {
@@ -376,7 +326,8 @@ int main(int argc, char* argv[]) try {
             if (record.group_id > 0 && record.message_id != 0) store.append(record);
             if (bot.is_followup(*msg)) msg->reply_to_bot = true;
             // 群聊防机器人互刷：只拦截会触发回复的消息
-            if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg)) {
+            if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg) &&
+                qlume::intervention(msg->text) != qlume::Intervention::kStop) {
                 std::string reason;
                 if (!loop_guard.allow(msg->peer_id, msg->sender_id, msg->mentioned,
                                       msg->reply_to_bot, qlume::now_epoch_seconds(), &reason)) {
@@ -395,6 +346,8 @@ int main(int argc, char* argv[]) try {
 
     std::cout << std::unitbuf << "Qlume 启动，正在连接 OneBot ...\n";
     std::thread run_thread([&] { client.run(); });
+    std::atomic<bool> schedule_stop{false};
+    std::thread schedule_thread([&] { runtime.run_schedule(schedule_stop); });
 
     // 主线程等待退出信号（Ctrl+C）
     while (!g_stop) {
@@ -405,13 +358,14 @@ int main(int argc, char* argv[]) try {
         }
     }
     if (stop_event) CloseHandle(stop_event);
+    schedule_stop = true;
 
     // 先停止接收新消息并等待在途任务；给 AI 请求留出自然结束的宽限期，超时后取消
     const int shutdown_wait = (std::max)(1000, cfg->shutdown_wait_ms);
     const int grace_ms = (std::min)(5000, shutdown_wait);
     if (!bot.stop(grace_ms)) {
         std::cout << "等待在途任务超时，取消 AI 请求并继续退出...\n";
-        ai.cancel();
+        runtime.cancel();
         if (!bot.stop(shutdown_wait - grace_ms)) {
             std::cerr << "在途任务仍未结束，强制退出\n";
             memory.save();
@@ -433,6 +387,7 @@ int main(int argc, char* argv[]) try {
     backfill_cv.notify_all();
     if (backfill_thread.joinable()) backfill_thread.join();
 
+    schedule_thread.join();
     client.stop();      // 触发 run() 返回（含自动重连循环退出）
     run_thread.join();
     memory.save();      // 落盘（SQLite 已增量写入，此处兼容收尾）

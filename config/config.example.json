@@ -119,5 +119,38 @@
   },
   "db_path": "data/qlume.db",
   "persona_path": "config/persona.md",
-  "data_dir": "data"
+  "data_dir": "data",
+  "features": {
+    "fast": {
+      "model": ""
+    },
+    "vision": {
+      "model": ""
+    },
+    "embedding": {
+      "model": "",
+      "timeout_ms": 2500
+    },
+    "parallel_tools": 3,
+    "followup_seconds": 25,
+    "disabled_tools": [],
+    "owner_only": [],
+    "group_denied": {},
+    "media": {
+      "api_base": "",
+      "api_key_env": "QLUME_MEDIA_KEY",
+      "asr_model": "",
+      "tts_model": "",
+      "image_model": "",
+      "voice": "alloy",
+      "timeout_ms": 20000,
+      "allow_guest": false
+    },
+    "mcp": {
+      "url": "",
+      "api_key_env": "",
+      "tools": [],
+      "timeout_ms": 5000
+    }
+  }
 }

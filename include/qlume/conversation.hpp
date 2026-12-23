@@ -2,6 +2,7 @@
 
 #include "qlume/config.hpp"
 #include "qlume/core/agent.hpp"
+#include "qlume/core/activity.hpp"
 #include "qlume/core/bot.hpp"
 #include "qlume/core/group_store.hpp"
 #include "qlume/core/media.hpp"
@@ -37,9 +38,10 @@ ModelInput prepare_input(const AppConfig& config, GroupStore& store, OnebotClien
                          StickerLibrary& stickers, std::atomic<int>& media_seq,
                          const std::vector<ChatMessage>& history);
 
-std::string answer(const AppConfig& config, OnebotClient& client, AiClient& ai,
-                   const ToolRegistry& tools, SenderRole role, const MergedMessage& msg,
-                   const std::vector<ChatMessage>& messages, StickerLibrary& stickers,
-                   const std::vector<std::string>& image_roots);
+std::string answer(const AppConfig& config, OnebotClient& client, AiClient& primary,
+                   AiClient* routed, const ToolRegistry& tools, ToolContext context,
+                   const MergedMessage& msg, const std::vector<ChatMessage>& messages,
+                   StickerLibrary& stickers, const std::vector<std::string>& image_roots,
+                   TurnTrace& trace, bool voice);
 
 }  // namespace qlume

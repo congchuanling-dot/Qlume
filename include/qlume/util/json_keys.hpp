@@ -44,6 +44,7 @@ inline constexpr char kName[] = "name";
 inline constexpr char kUrl[] = "url";
 inline constexpr char kFile[] = "file";
 inline constexpr char kId[] = "id";
+inline constexpr char kOutFormat[] = "out_format";
 }  // namespace onebot_keys
 
 // 大模型 OpenAI 兼容接口字段
@@ -251,6 +252,56 @@ inline constexpr char kDefaultRepo[] = "default_repo";
 inline constexpr char kMaxOutputBytes[] = "max_output_bytes";
 inline constexpr char kBiliscope[] = "biliscope";
 inline constexpr char kBiliBin[] = "bili_bin";
+inline constexpr char kFeatures[] = "features";
+inline constexpr char kFast[] = "fast";
+inline constexpr char kVision[] = "vision";
+inline constexpr char kParallelTools[] = "parallel_tools";
+inline constexpr char kFollowupSeconds[] = "followup_seconds";
+inline constexpr char kDisabledTools[] = "disabled_tools";
+inline constexpr char kOwnerOnly[] = "owner_only";
+inline constexpr char kGroupDenied[] = "group_denied";
+inline constexpr char kMedia[] = "media";
+inline constexpr char kMcp[] = "mcp";
+inline constexpr char kAsrModel[] = "asr_model";
+inline constexpr char kTtsModel[] = "tts_model";
+inline constexpr char kImageModel[] = "image_model";
+inline constexpr char kVoice[] = "voice";
+inline constexpr char kAllowGuest[] = "allow_guest";
+inline constexpr char kTools[] = "tools";
+inline constexpr char kUrl[] = "url";
+inline constexpr char kEmbedding[] = "embedding";
 }  // namespace config_keys
+
+namespace extension_keys {
+inline constexpr char kJsonrpc[] = "jsonrpc";
+inline constexpr char kMethod[] = "method";
+inline constexpr char kParams[] = "params";
+inline constexpr char kId[] = "id";
+inline constexpr char kResult[] = "result";
+inline constexpr char kName[] = "name";
+inline constexpr char kArguments[] = "arguments";
+inline constexpr char kProtocolVersion[] = "protocolVersion";
+inline constexpr char kCapabilities[] = "capabilities";
+inline constexpr char kClientInfo[] = "clientInfo";
+inline constexpr char kVersion[] = "version";
+inline constexpr char kTools[] = "tools";
+inline constexpr char kDescription[] = "description";
+inline constexpr char kInputSchema[] = "inputSchema";
+inline constexpr char kContent[] = "content";
+inline constexpr char kText[] = "text";
+inline constexpr char kIsError[] = "isError";
+inline constexpr char kVoice[] = "voice";
+inline constexpr char kInput[] = "input";
+inline constexpr char kResponseFormat[] = "response_format";
+inline constexpr char kPrompt[] = "prompt";
+inline constexpr char kData[] = "data";
+inline constexpr char kB64Json[] = "b64_json";
+inline constexpr char kModel[] = "model";
+inline constexpr char kEmbedding[] = "embedding";
+inline constexpr char kIndex[] = "index";
+inline constexpr char kSteps[] = "steps";
+inline constexpr char kGoal[] = "goal";
+inline constexpr char kTool[] = "tool";
+}  // namespace extension_keys
 
 }  // namespace qlume

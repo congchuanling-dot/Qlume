@@ -7,7 +7,7 @@
 
 namespace qlume {
 
-// 消息发送者权限等级：当前内置工具对 guest 也开放，owner/full_access 区分保留给后续敏感功能
+// 消息发送者权限等级：由会话准入和每个工具的最小授权共同决定
 enum class SenderRole { kOwner, kFullAccess, kGuest, kBlocked };
 
 // 根据配置判定一条消息发送者的权限：

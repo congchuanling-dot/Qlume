@@ -58,6 +58,13 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | ai | `net/ai.hpp/.cpp` | OpenAI 兼容客户端（WinHTTP HTTPS，含 Tool Calling） | util |
 | onebot_client | `net/onebot_client.hpp/.cpp` | WS 客户端（WinHTTP，重连+心跳+echo 回执串行发送） | util |
 | tools | `tools/*.hpp/.cpp` | Agent 工具包：`register_builtin_tools` + search_group_history / fetch_url / web_search / reposcope / biliscope | core, util, config |
+| runtime | `runtime.hpp/.cpp` | 应用层装配、会话流程、模型选择、提醒投递 | core, net, tools |
+| intent | `core/intent.hpp/.cpp` | 追问、打断、意图规则、稀疏向量 | util |
+| commands | `core/commands.hpp/.cpp` | 用户指令解析与本地操作 | memory, activity |
+| activity | `core/activity.hpp/.cpp` | SQLite 性能追踪、主题、风格、知识、定时任务、暂停项 | SQLite, intent |
+| extensions | `net/extensions.hpp/.cpp` | WinHTTP 语音、图片、向量和 MCP 协议适配 | agent, util |
+| 管理台 | `scripts/admin.py`、`web/` | 回环端口鉴权、查看状态和受限管理 | Python 标准库、SQLite |
+| 知识导入 | `scripts/knowledge.py` | 本地 UTF-8 文本按段导入个人知识库 | Python 标准库、SQLite |
 | util | `util/*.hpp/.cpp` | 通用工具包：字符串/编码、JSON（含字段名常量）、时间、文件、HTTP/URL/WinHandle、进程、文本校验 | nlohmann/json, WinHTTP |
 
 依赖规则：**core 不依赖 net 的具体实现细节**；`memory` 通过 `AiClient` 声明使用网络，
@@ -72,6 +79,8 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | WS 接收线程 | 收事件 → 解析 → 群消息写 SQLite → `bot.on_message` | **禁止做网络调用**，只做本地入库与写防抖缓冲 |
 | 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
 | Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（群内按群号和发送者区分）（`busy_` 集合保证） |
+| 定时线程 | 写健康状态，领取到期提醒并等待回执 | 独立连接，领取完成后再投递，关闭 OneBot 前退出 |
+| 工具并发 | 每轮等待读取结果后按请求顺序装配 | 只并行显式标记的无副作用工具，MCP 串行 |
 | 发送 | Worker 线程调 `send_*_msg`（带 echo 等待回执） | 分片串行确认发送；`send_raw` 内部加锁 |
 
 ---
@@ -145,7 +154,7 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\C
 cmake --preset win64
 cmake --build --preset win64
 
-# 七个测试，全部 exit 0 才算通过
+# 八个测试，全部 exit 0 才算通过
 .\build\test_onebot.exe
 .\build\test_bot.exe
 .\build\test_memory.exe
@@ -153,6 +162,8 @@ cmake --build --preset win64
 .\build\test_util.exe
 .\build\test_agent.exe
 .\build\test_tools.exe
+.\build\test_features.exe
+python -X utf8 tests/test_pipeline.py
 ```
 
 - **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。
@@ -224,7 +235,7 @@ cmake --build --preset win64
 4. **分片必须沿 UTF-8 码点/标点边界**，禁止按 `char` 硬切中文（中文 3 字节）。
 5. **回调/调度线程不得做阻塞网络调用**，否则单会话卡住全站（历史 bug 教训）。
 6. **长文/记忆历史数据**写入 `data/`，加锁 + 原子写（临时文件 + `rename`），禁止直接覆盖写。
-7. **阶段 8 剩余项**：敏感词校验、Function Calling、RAG、语音——做之前先与用户确认优先级，不要擅自开工。（已实现：表情包、图片多模态、流式输出、联网搜索、群聊引用回复、`[[noreply]]`/`[[split]]`、群上下文注入、SQLite 群消息全量持久化与提问者前后发言上下文）
+7. **扩展默认关闭**。用户已要求阶段五至十一，RAG、语音和 MCP 在本轮实现。新扩展不得隐式使用主密钥访问其他服务。授权与工具可见性使用同一规则，执行时再次校验。
 8. **改 `CMakeLists.txt` 后必须重新 `cmake --preset win64`** 再构建，直接 `--build` 可能沿用旧生成文件。
 9. **不写死密钥**：API key 一律走环境变量；新增任何密钥类配置只能进 `config.example.json` 占位，不写真实值。
 10. **测试可重复**：测试若产生临时文件（如 `test_memory`、`test_group_store`、`test_util` 在 `build/.test_*` 下的临时目录），必须在用例开头清理、结尾移除，避免二次运行失败。

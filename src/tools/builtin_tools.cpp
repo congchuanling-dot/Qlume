@@ -14,7 +14,7 @@ namespace qlume {
 
 void register_builtin_tools(ToolRegistry& registry, const AppConfig& cfg,
                             const GroupStore& store) {
-    register_group_history_tool(registry, store);
+    register_group_history_tool(registry, store, cfg.ignored_users);
 
     const FetchUrlClient fetch_url(cfg.fetch_url);
     fetch_url.register_tools(registry);

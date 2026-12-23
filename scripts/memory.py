@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("user", type=positive_id, help="用户 QQ 号")
     parser.add_argument("--group", type=positive_id, help="群号，默认选择私聊")
+    parser.add_argument("--topic", help="命名主题，留空为默认主题")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--edit", type=positive_id, help="要纠正的记忆 ID")
     operation.add_argument("--delete", type=positive_id, help="要删除的记忆 ID")
@@ -33,6 +34,10 @@ def main():
     path = (root / (cfg.get("db_path") or default)).resolve()
     mode = "rw" if args.edit or args.delete else "ro"
     scope = f"group:{args.group}" if args.group else "private"
+    if args.topic and args.topic != "默认":
+        if "#" in args.topic or len(args.topic.encode("utf8")) > 60:
+            parser.error("无效主题名")
+        scope += "#" + args.topic
     target = (args.user, scope)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)) as db, db:
         if mode == "ro":
@@ -44,7 +49,7 @@ def main():
             return
         if args.edit:
             result = db.execute(
-                "UPDATE memory_facts SET content=?, keywords_json='[]', updated_at=? "
+                "UPDATE memory_facts SET content=?, category='manual', importance=1, keywords_json='[]', updated_at=? "
                 "WHERE user_id=? AND scope=? AND id=?",
                 (args.text.strip(), int(time.time()), *target, args.edit),
             )

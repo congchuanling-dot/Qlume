@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from websockets.sync.server import serve
 
+import feature_flow
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,6 +27,9 @@ class Model(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
+        if self.path == "/voice.mp3":
+            self.wfile.write(b"ID3record")
+            return
         if self.path == "/photo.png":
             self.wfile.write(b"fake photo")
             return
@@ -33,7 +38,10 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(dict(results=[result])).encode())
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if feature_flow.mock_extension(self, raw):
+            return
+        body = json.loads(raw)
         if self.path == "/get_msg":
             mid = body["message_id"]
             self.server.quotes.append(mid)
@@ -54,6 +62,15 @@ class Model(BaseHTTPRequestHandler):
         if isinstance(question, list):
             question = question[0]["text"]
         question = question.split("【当前问题】\n")[-1]
+        if "任务规划器" in messages[0]["content"]:
+            assert question == "比较天气数据"
+            plan = {"steps": [{"goal": "检索天气", "tool": "web_search", "query": "weather"},
+                              {"goal": "比较结论", "tool": "mcp_call", "query": "禁止执行"}]}
+            self.send_response(200)
+            self.end_headers()
+            response = {"choices": [{"message": {"content": json.dumps(plan)}}]}
+            self.wfile.write(json.dumps(response).encode())
+            return
         if body["model"] == "mock-planner":
             plan = {"need_search": True, "intent": "fact", "subject": "weather",
                     "queries": [{"q": "weather", "purpose": "main", "lang": "en"}]}
@@ -70,6 +87,9 @@ class Model(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
             return
+        if body["model"] == "mock-fast" and "路由回退" in question:
+            self.send_error(503)
+            return
         if not body.get("stream"):
             self.send_response(503)
             self.end_headers()
@@ -83,12 +103,15 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(("data:" + json.dumps(obj) + "\r\n\r\n").encode())
             self.wfile.flush()
 
-        if last["role"] == "tool":
+        if feature_flow.model_reply(body, delta, question):
+            pass
+        elif last["role"] == "tool":
             delta(content="已查到")
         elif "查天气" in question:
             delta(tool_calls=[{"index": 0, "id": "web", "function": {
                 "name": "web_search", "arguments": '{"query":"weather"}'}}])
         elif "昨天谁说过" in question:
+            delta(content="这句超过二十个字的工具调用前言不能直接发布给用户。")
             delta(tool_calls=[{"index": 0, "id": "lookup", "function": {
                 "name": "search_group_history", "arguments": '{"query":'}}])
             delta(tool_calls=[{"index": 0, "function": {"arguments": '"昨天"}'}}])
@@ -207,7 +230,8 @@ def main():
         (root / "config").mkdir()
         (root / "build").mkdir()
         for name in ("start.cmd", "start.ps1", "build/qlume.exe", "config/persona.md"):
-            shutil.copy(ROOT / name, root / name)
+            source = os.getenv("QLUME_TEST_EXE") if name == "build/qlume.exe" else None
+            shutil.copy(source or ROOT / name, root / name)
         cfg = json.loads((ROOT / "config/config.example.json").read_text(encoding="utf8"))
         cfg["onebot"].update(ws_url=f"ws://127.0.0.1:{gateway.socket.getsockname()[1]}/",
                              http_url=f"http://127.0.0.1:{model.server_port}", access_token="offline")
@@ -219,9 +243,11 @@ def main():
                                     api_key_env="QLUME_TEST_MODEL", model="mock-planner")
         cfg.update(max_history=2, debounce_ms=40, incomplete_wait_ms=40, group_history_backfill_count=0,
                    bubble_interval_ms=0, send_timeout_ms=1000)
+        feature_flow.configure(cfg)
         (root / "config/config.json").write_text(json.dumps(cfg), encoding="utf8")
         model.calls = []
         model.quotes = []
+        model.extensions = []
         (root / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/memory.py", root / "scripts")
         model.slow = Event()
@@ -230,14 +256,19 @@ def main():
             Thread(target=server.serve_forever, daemon=True).start()
 
         def launch(action):
-            subprocess.run(["cmd.exe", "/d", "/c", "start.cmd", action], cwd=root,
-                           env=dict(os.environ, QLUME_TEST_MODEL="fake"),
-                           check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+            # Windows 隐藏启动的进程可能继承测试管道；只在停止时收集输出。
+            result = subprocess.run(["cmd.exe", "/d", "/c", "start.cmd", action], cwd=root,
+                                    stdout=subprocess.PIPE if action == "stop" else None,
+                                    env=dict(os.environ, QLUME_TEST_MODEL="fake"),
+                                    check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+            if action == "stop":
+                assert b"pending work may have been interrupted" not in result.stdout, result.stdout
 
         try:
             launch("start")
             first = connections.get(timeout=5)
             exercise(first, model)
+            feature_flow.exercise(first, model, cfg, root)
             config_path = root / "config/config.json"
             original = config_path.read_bytes()
             config_path.write_text("{bad", encoding="ascii")
@@ -250,7 +281,7 @@ def main():
                 config_path.write_bytes(original)
             launch("restart")
             assert first.close_code is not None
-            connections.get(timeout=5)
+            feature_flow.after_restart(connections.get(timeout=5))
         finally:
             model.release.set()
             launch("stop")

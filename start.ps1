@@ -49,6 +49,8 @@ try {
 
     foreach ($process in $running) {
         if (-not $process.HasExited) {
+            # Retain the native handle before signalling a process started by another shell.
+            [void]$process.Handle
             $eventName = "Local\QlumeStop-$($process.Id)"
             try {
                 $signal = [Threading.EventWaitHandle]::OpenExisting($eventName)
@@ -64,7 +66,7 @@ try {
             if (-not $process.WaitForExit(90000)) {
                 throw "Qlume is still shutting down (PID $($process.Id))."
             }
-            if ($process.ExitCode -ne 0) {
+            if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) {
                 Write-Warning "Qlume exited with code $($process.ExitCode). Some pending work may have been interrupted."
             }
         }
