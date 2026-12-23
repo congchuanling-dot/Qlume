@@ -25,6 +25,7 @@ constexpr int kMinTimeoutMs = 1000;
 // 单次 HTTP 请求结果
 struct HttpResult {
     long status = 0;
+    std::vector<ToolCall> calls;
     std::string body;
     std::string error;
     bool retryable = false;
@@ -237,33 +238,50 @@ HttpResult post_json_request(const std::string& url, const std::string& api_key,
 }
 
 // 处理一个完整 SSE 事件，提取 delta 文本累积到 full 并回调 on_delta
-void handle_sse_event(const std::string& event, std::string& full,
-                      const std::function<void(const std::string&)>& on_delta) {
-    std::size_t line_start = 0;
-    while (line_start < event.size()) {
-        std::size_t line_end = event.find('\n', line_start);
-        if (line_end == std::string::npos) line_end = event.size();
-        std::string line = event.substr(line_start, line_end - line_start);
-        line_start = line_end + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("data: ", 0) != 0) continue;
-
-        const std::string data = line.substr(6);
-        if (data == "[DONE]") continue;
-        try {
-            const auto j = nlohmann::json::parse(data);
-            const auto& choices = j.value(ai_keys::kChoices, nlohmann::json::array());
-            if (!choices.empty()) {
-                const auto content = choices[0]
-                                         .value(ai_keys::kDelta, nlohmann::json::object())
-                                         .value(ai_keys::kContent, "");
-                if (!content.empty()) {
-                    full += content;
-                    if (on_delta) on_delta(content);
+// 按行消费 SSE，兼容 LF、CRLF、无空格的 data: 和跨包的工具参数。
+bool consume_delta(const std::string& line, HttpResult& res, bool& finished,
+                   const std::function<void(const std::string&)>& on_delta) {
+    if (line.rfind("data:", 0) != 0) return true;
+    const auto data = trim_whitespace(line.substr(5));
+    if (data == "[DONE]") {
+        finished = true;
+        return true;
+    }
+    if (data.empty()) return true;
+    try {
+        const auto event = nlohmann::json::parse(data);
+        const auto& choices = event.at(ai_keys::kChoices);
+        if (choices.empty()) return true;
+        const auto& choice = choices.at(0);
+        if (choice.contains(ai_keys::kFinishReason) && !choice.at(ai_keys::kFinishReason).is_null()) {
+            const auto reason = json_field_str(choice, ai_keys::kFinishReason);
+            if (reason != "stop" && reason != "tool_calls") return false;
+            finished = true;
+        }
+        if (!choice.contains(ai_keys::kDelta)) return true;
+        const auto& delta = choice.at(ai_keys::kDelta);
+        if (delta.contains(ai_keys::kToolCalls) && delta.at(ai_keys::kToolCalls).is_array()) {
+            for (const auto& item : delta.at(ai_keys::kToolCalls)) {
+                const auto idx = item.value(ai_keys::kIndex, std::size_t{0});
+                if (idx >= 16) return false;
+                if (res.calls.size() <= idx) res.calls.resize(idx + 1);
+                auto& call = res.calls[idx];
+                call.id += json_field_str(item, ai_keys::kId);
+                if (item.contains(ai_keys::kFunction)) {
+                    const auto& fn = item.at(ai_keys::kFunction);
+                    call.name += json_field_str(fn, ai_keys::kName);
+                    call.arguments += json_field_str(fn, ai_keys::kArguments);
                 }
             }
-        } catch (const nlohmann::json::exception&) {
         }
+        const auto text = json_field_str(delta, ai_keys::kContent);
+        if (!text.empty()) {
+            res.body += text;
+            if (on_delta && res.calls.empty()) on_delta(text);
+        }
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        return false;
     }
 }
 
@@ -271,7 +289,8 @@ void handle_sse_event(const std::string& event, std::string& full,
 HttpResult post_stream_request(const std::string& url, const std::string& api_key,
                                const std::string& payload, int timeout_ms,
                                const std::atomic<bool>& cancel_flag,
-                               const std::function<void(const std::string&)>& on_delta) {
+                               const std::function<void(const std::string&)>& on_delta,
+                               const std::function<bool()>& expired) {
     HttpResult res;
     if (cancel_flag.load()) {
         res.cancelled = true;
@@ -351,30 +370,35 @@ HttpResult post_stream_request(const std::string& url, const std::string& api_ke
         return res;
     }
 
-    std::string full;
+    bool finished = false;
     std::string buffer;
     char buf[4096];
-    while (true) {
-        if (cancel_flag.load()) {
+    while (!finished) {
+        if (cancel_flag.load() || (expired && expired())) {
             res.cancelled = true;
-            res.error = "已取消";
             return res;
         }
         DWORD bytes_read = 0;
-        const BOOL ok = WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read);
-        if (!ok || bytes_read == 0) break;
-        buffer.append(buf, bytes_read);
-        std::size_t pos;
-        while ((pos = buffer.find("\n\n")) != std::string::npos) {
-            const std::string event = buffer.substr(0, pos);
-            buffer.erase(0, pos + 2);
-            handle_sse_event(event, full, on_delta);
+        if (!WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read)) {
+            res.error = "AI 流读取失败";
+            return res;
         }
+        buffer.append(buf, bytes_read);
+        if (!bytes_read) buffer += '\n';
+        std::size_t pos;
+        while ((pos = buffer.find('\n')) != std::string::npos) {
+            const auto line = buffer.substr(0, pos);
+            buffer.erase(0, pos + 1);
+            if (!consume_delta(line, res, finished, on_delta)) {
+                res.error = "AI 流格式异常或回复被截断";
+                return res;
+            }
+        }
+        if (!bytes_read) break;
     }
-    if (!buffer.empty()) handle_sse_event(buffer, full, on_delta);
-    res.body = std::move(full);
-    if (res.body.empty()) {
-        res.error = "模型返回为空";
+    if (!finished) res.error = "AI 流意外中断";
+    for (const auto& call : res.calls) {
+        if (call.id.empty() || call.name.empty()) res.error = "工具调用不完整";
     }
     return res;
 }
@@ -550,7 +574,17 @@ std::optional<std::string> AiClient::chat_stream(
     const std::function<void(const std::string&)>& on_delta,
     std::string* error) const {
     set_error(error, "");
-    const std::string payload = build_payload(model_, messages, true, {});
+    auto result = stream_completion(messages, {}, on_delta, error);
+    if (!result) return std::nullopt;
+    return result->content;
+}
+
+std::optional<ChatMessage> AiClient::stream_completion(
+    const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
+    const std::function<void(const std::string&)>& on_delta, std::string* error,
+    const std::function<bool()>& expired) const {
+    set_error(error, "");
+    const std::string payload = build_payload(model_, messages, true, tools);
     const std::string url = api_base_ + "/chat/completions";
     const int attempts = 1 + max_retries_;
     std::string last_error;
@@ -560,13 +594,15 @@ std::optional<std::string> AiClient::chat_stream(
             return std::nullopt;
         }
         const HttpResult res =
-            post_stream_request(url, api_key_, payload, timeout_ms_, cancelled_, on_delta);
+            post_stream_request(url, api_key_, payload, timeout_ms_, cancelled_, on_delta, expired);
         if (res.cancelled || cancelled_.load()) {
             set_error(error, "已取消");
             return std::nullopt;
         }
         if (res.status >= 200 && res.status < 300) {
-            if (!res.body.empty()) return res.body;
+            if (res.error.empty() && (!res.body.empty() || !res.calls.empty())) {
+                return ChatMessage{Role::kAssistant, res.body, {}, res.calls, {}};
+            }
             last_error = res.error.empty() ? "模型返回为空" : res.error;
             break;
         }

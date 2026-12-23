@@ -89,6 +89,7 @@ struct InputStatusNotice {
 
 // 被引用消息的信息（get_msg 的 data 对象）
 struct QuotedMessageInfo {
+    std::vector<std::string> image_refs;
     std::int64_t user_id = 0;
     std::string sender_name;
     std::string text;

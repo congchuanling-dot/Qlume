@@ -239,5 +239,7 @@ int main() {
         std::filesystem::remove_all(base, ec);
     }
 
+    assert(qlume::tail_chars("测试中文🙂", 3) == "中文🙂");
+    assert(qlume::tail_chars("测试", 0) == "测试");
     return 0;
 }

@@ -74,8 +74,11 @@ public:
     void record_turns(const SessionKey& key, const std::string& user_text,
                       const std::string& reply);
     // 对已经取出的溢出对话做摘要 + 长期记忆巩固（可放到后台线程执行）
-    void consolidate_evictions(AiClient& ai, const SessionKey& key, std::int64_t user_id,
-                               const std::vector<std::pair<Role, std::string>>& evictions);
+    std::vector<SessionKey> pending_sessions() const;
+    bool flush_pending(AiClient& ai, const SessionKey& key);
+    bool consolidate_evictions(AiClient& ai, const SessionKey& key, std::int64_t user_id,
+                               const std::vector<std::pair<Role, std::string>>& evictions,
+                               std::int64_t last = 0);
 
     // ---- 持久化（SQLite 为增量写入；save 保留用于兼容旧调用） ----
     void load();
@@ -89,6 +92,7 @@ private:
     };
 
     bool open_db();
+    void transaction(const std::function<void()>& action);
     bool exec_sql(const char* sql);
     void prune_turns(const std::string& scope_key);
     void import_legacy_json();
@@ -98,7 +102,7 @@ private:
     std::string db_path_;
     sqlite3* db_ = nullptr;
 
-    mutable std::mutex mutex_;
+    mutable std::recursive_mutex mutex_;
     std::unordered_map<SessionKey, SessionMemory, SessionKeyHash> sessions_;
     // key = "<user_id>|<scope>"
     std::unordered_map<std::string, std::vector<MemoryFact>> facts_;

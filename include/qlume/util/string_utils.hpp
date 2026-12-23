@@ -7,6 +7,10 @@
 
 namespace qlume {
 
+std::size_t utf8_char_count(const std::string& text);
+std::size_t utf8_char_bytes(unsigned char lead);
+std::string tail_chars(const std::string& text, int count);
+
 // ---- 字符串操作 ----
 
 // 去掉首尾空白字符（isspace）

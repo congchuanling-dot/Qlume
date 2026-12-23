@@ -384,6 +384,16 @@ std::optional<QuotedMessageInfo> parse_quoted_message(std::string_view data_json
     const auto msg_it = j.find(onebot_keys::kMessage);
     if (msg_it != j.end()) {
         out.text = summarize_segments_json(*msg_it);
+        if (msg_it->is_array()) {
+            for (const auto& segment : *msg_it) {
+                if (json_field_str(segment, onebot_keys::kType) != "image") continue;
+                auto data = segment.find(onebot_keys::kData);
+                if (data == segment.end() || !data->is_object()) continue;
+                auto ref = json_field_str(*data, onebot_keys::kUrl);
+                if (ref.empty()) ref = json_field_str(*data, onebot_keys::kFile);
+                out.image_refs.push_back(ref);
+            }
+        }
     } else {
         out.text = json_field_str(j, onebot_keys::kRawMessage);
     }
@@ -764,22 +774,6 @@ std::vector<std::string> split_bubbles(const std::string& reply, int max_bubbles
 }
 
 namespace {
-
-std::size_t utf8_char_count(const std::string& text) {
-    std::size_t n = 0;
-    for (unsigned char c : text) {
-        if ((c & 0xC0) != 0x80) ++n;
-    }
-    return n;
-}
-
-std::size_t utf8_char_bytes(unsigned char lead) {
-    if ((lead & 0x80) == 0) return 1;
-    if ((lead & 0xE0) == 0xC0) return 2;
-    if ((lead & 0xF0) == 0xE0) return 3;
-    if ((lead & 0xF8) == 0xF0) return 4;
-    return 1;
-}
 
 std::vector<std::string> split_by_char_limit(const std::string& text, int max_chars) {
     std::vector<std::string> out;

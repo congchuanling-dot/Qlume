@@ -19,6 +19,7 @@ bool LoopGuard::allow(std::int64_t group_id, std::int64_t user_id, bool is_at,
     while (!st.triggers.empty() && st.triggers.front() < window_start) {
         st.triggers.pop_front();
     }
+    if (st.triggers.empty()) st.quote_only_streak = 0;
     if (now_secs < st.cooldown_until) {
         if (!is_at) {
             if (reason != nullptr) *reason = "疑似机器人互刷冷却中";

@@ -53,6 +53,10 @@ void OnebotClient::run() {
     int backoff_ms = 1000;
     while (!stop_requested()) {
         if (connect_ws()) {
+            if (stop_requested()) {
+                cleanup();
+                break;
+            }
             std::cout << "[onebot] 已连接\n";
             connection_lost_ = false;
             last_heartbeat_ms_ = steady_now_ms();
@@ -90,6 +94,7 @@ void OnebotClient::stop() {
     running_ = false;
     stop_requested_ = true;
     fail_pending("client stopping");
+    std::lock_guard<std::mutex> guard(send_mutex_);
     if (websocket_) {
         WinHttpWebSocketClose(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
     }
@@ -127,6 +132,7 @@ bool OnebotClient::connect_ws() {
         ok = WinHttpReceiveResponse(request.get(), nullptr);
     }
     if (ok) {
+        std::lock_guard<std::mutex> guard(send_mutex_);
         websocket_.reset(WinHttpWebSocketCompleteUpgrade(request.get(), 0));
         ok = static_cast<bool>(websocket_);
     }
@@ -141,6 +147,7 @@ bool OnebotClient::connect_ws() {
 
 void OnebotClient::receive_loop() {
     std::vector<char> buf(65536);
+    std::string fragments;
     while (running_) {
         DWORD bytes_read = 0;
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
@@ -152,15 +159,27 @@ void OnebotClient::receive_loop() {
             break;
         }
 
+        if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+        if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) {
+            fragments.append(buf.data(), bytes_read);
+            if (fragments.size() > 8388608) break;
+            continue;
+        }
         if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-            std::string text(buf.data(), bytes_read);
+            std::string text;
+            text.swap(fragments);
+            text.append(buf.data(), bytes_read);
             // 心跳：用子串匹配 meta_event.heartbeat，避免每条消息都做完整 JSON 解析
             if (text.find("\"heartbeat\"") != std::string::npos) {
                 last_heartbeat_ms_ = steady_now_ms();
             }
             // Action 回执优先消费，不交给事件回调
             if (handle_reply_frame(text)) continue;
-            if (on_message_) on_message_(std::move(text));
+            try {
+                if (on_message_) on_message_(std::move(text));
+            } catch (const std::exception& error) {
+                std::cerr << "[onebot] 事件处理失败 " << error.what() << '\n';
+            }
         }
     }
 
@@ -177,6 +196,7 @@ void OnebotClient::watchdog_loop() {
             break;
         }
         if (steady_now_ms() - last_heartbeat_ms_ > heartbeat_timeout_ms_) {
+            std::lock_guard<std::mutex> guard(send_mutex_);
             // 心跳超时：强制断开，触发 receive_loop 退出 → run() 重连
             if (websocket_) {
                 WinHttpWebSocketClose(websocket_.get(),
@@ -349,7 +369,8 @@ bool OnebotClient::send_raw(const std::string& text) {
     return true;
 }
 
-std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string& file) const {
+std::optional<std::string> OnebotClient::fetch_image_data_url(
+    const std::string& file, std::size_t max_bytes) const {
     std::string download_url;
     if (file.rfind("http://", 0) == 0 || file.rfind("https://", 0) == 0) {
         download_url = file;   // 直接给了 url
@@ -370,15 +391,15 @@ std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string&
             const auto j = nlohmann::json::parse(*resp);
             download_url = j.at(onebot_keys::kData).at(onebot_keys::kUrl).get<std::string>();
         } catch (const nlohmann::json::exception&) {
-            std::cerr << "[image] get_image 响应解析失败: " << *resp << "\n";
+            std::cerr << "[image] get_image 响应解析失败\n";
             return std::nullopt;
         }
     }
     if (download_url.empty()) return std::nullopt;
 
-    const auto bytes = http_get_bytes(download_url);
+    const auto bytes = http_get_bytes(download_url, max_bytes);
     if (!bytes || bytes->empty()) {
-        std::cerr << "[image] 下载失败: " << download_url << "\n";
+        std::cerr << "[image] 下载失败或超出大小限制\n";
         return std::nullopt;
     }
 
@@ -392,30 +413,11 @@ std::optional<std::string> OnebotClient::fetch_image_data_url(const std::string&
 
 ImageFetchResult OnebotClient::fetch_quoted_images(std::int64_t message_id) const {
     ImageFetchResult result;
-    // SnowLuma 的 message_id 为有符号 32 位，负值合法；只有 0 才无效
-    if (message_id == 0 || http_url_.empty()) return result;
-
-    nlohmann::json req;
-    req[onebot_keys::kMessageId] = message_id;
-    const auto resp = http_post_json(http_url_ + "/get_msg", req.dump(), http_access_token_);
-    if (!resp) return result;
-    const auto data = parse_action_data(*resp);
-    if (!data || !data->is_object()) return result;
-    try {
-        const auto it = data->find(onebot_keys::kMessage);
-        if (it == data->end() || !it->is_array()) return result;
-        for (const auto& seg : *it) {
-            if (!seg.is_object() || json_field_str(seg, onebot_keys::kType) != "image") continue;
-            result.had_images = true;
-            const auto data_it = seg.find(onebot_keys::kData);
-            if (data_it == seg.end() || !data_it->is_object()) continue;
-            const auto& d = *data_it;
-            std::string ref = json_field_str(d, onebot_keys::kUrl);
-            if (ref.empty()) ref = json_field_str(d, onebot_keys::kFile);
-            if (ref.empty()) continue;
-            if (auto data_url = fetch_image_data_url(ref)) result.data_urls.push_back(*data_url);
+    if (auto info = fetch_quoted_message(message_id)) {
+        result.had_images = !info->image_refs.empty();
+        for (const auto& ref : info->image_refs) {
+            if (auto url = fetch_image_data_url(ref)) result.data_urls.push_back(*url);
         }
-    } catch (const nlohmann::json::exception&) {
     }
     return result;
 }
@@ -613,7 +615,7 @@ std::optional<DownloadedMedia> OnebotClient::download_media(const MediaRef& ref,
     }
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return std::nullopt;
 
-    const auto bytes = http_get_bytes(url);
+    const auto bytes = http_get_bytes(url, max_bytes);
     if (!bytes || bytes->empty()) return std::nullopt;
     if (max_bytes > 0 && bytes->size() > max_bytes) return std::nullopt;
     if (filename.empty()) {
@@ -654,6 +656,7 @@ std::string OnebotClient::fetch_group_name(std::int64_t group_id) const {
 
 void OnebotClient::cleanup() {
     fail_pending("connection closed");
+    std::lock_guard<std::mutex> guard(send_mutex_);
     if (websocket_) {
         WinHttpWebSocketShutdown(websocket_.get(), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
                                  nullptr, 0);

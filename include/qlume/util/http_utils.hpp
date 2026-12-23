@@ -33,7 +33,7 @@ bool parse_http_url(const std::string& url, UrlParts& out);
 bool parse_url(const std::wstring& url, UrlParts& out);
 
 // WinHTTP GET 下载 url，返回原始字节；失败返回 nullopt
-std::optional<std::string> http_get_bytes(const std::string& url);
+std::optional<std::string> http_get_bytes(const std::string& url, std::size_t max_bytes = 0);
 
 // WinHTTP POST JSON（带 Authorization），返回响应体；失败返回 nullopt
 std::optional<std::string> http_post_json(const std::string& url, const std::string& body,

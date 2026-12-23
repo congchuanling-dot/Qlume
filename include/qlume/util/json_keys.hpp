@@ -48,6 +48,8 @@ inline constexpr char kId[] = "id";
 
 // 大模型 OpenAI 兼容接口字段
 namespace ai_keys {
+inline constexpr char kFinishReason[] = "finish_reason";
+inline constexpr char kIndex[] = "index";
 inline constexpr char kModel[] = "model";
 inline constexpr char kStream[] = "stream";
 inline constexpr char kWebSearchOptions[] = "web_search_options";

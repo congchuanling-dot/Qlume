@@ -75,7 +75,7 @@ bool parse_url(const std::wstring& url, UrlParts& out) {
     return true;
 }
 
-std::optional<std::string> http_get_bytes(const std::string& url) {
+std::optional<std::string> http_get_bytes(const std::string& url, std::size_t max_bytes) {
     UrlParts parts;
     if (!parse_http_url(url, parts)) return std::nullopt;
     const bool is_https = (url.rfind("https://", 0) == 0);
@@ -85,25 +85,12 @@ std::optional<std::string> http_get_bytes(const std::string& url) {
     if (!session) return std::nullopt;
     WinHttpSetTimeouts(session.get(), 5000, 10000, 20000, 20000);
 
-    // 启用 TLS 1.1/1.2（腾讯 CDN 可能要求）
-    const DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
-                            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-    WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS,
-                     const_cast<DWORD*>(&protocols), sizeof(protocols));
-
     WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
     if (!connect) return std::nullopt;
     WinHandle request(WinHttpOpenRequest(connect.get(), L"GET", parts.path.c_str(), nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          is_https ? WINHTTP_FLAG_SECURE : 0));
     if (!request) return std::nullopt;
-
-    // 忽略证书链错误（腾讯多媒体 CDN 证书链 WinHttp 可能不信任）
-    const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                            SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-    WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS,
-                     const_cast<DWORD*>(&sec_flags), sizeof(sec_flags));
 
     // 腾讯等下载地址需要 User-Agent
     WinHttpAddRequestHeaders(request.get(), L"User-Agent: qlume/0.1\r\n",
@@ -117,10 +104,19 @@ std::optional<std::string> http_get_bytes(const std::string& url) {
         return std::nullopt;
     }
 
+    DWORD status = 0;
+    DWORD size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             nullptr, &status, &size, nullptr) || status < 200 || status >= 300) {
+        return std::nullopt;
+    }
     std::string out;
     char buf[8192];
     DWORD bytes_read = 0;
-    while (WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read) && bytes_read > 0) {
+    for (;;) {
+        if (!WinHttpReadData(request.get(), buf, sizeof(buf), &bytes_read)) return std::nullopt;
+        if (!bytes_read) break;
+        if (max_bytes && out.size() + bytes_read > max_bytes) return std::nullopt;
         out.append(buf, bytes_read);
     }
     if (out.empty()) return std::nullopt;
@@ -187,11 +183,6 @@ std::optional<std::string> http_request(const std::string& method, const std::st
     if (!session) return std::nullopt;
     WinHttpSetTimeouts(session.get(), timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
-    const DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
-                            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-    WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS,
-                     const_cast<DWORD*>(&protocols), sizeof(protocols));
-
     WinHandle connect(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
     if (!connect) return std::nullopt;
     WinHandle request(WinHttpOpenRequest(connect.get(), to_wide(method).c_str(),
@@ -199,12 +190,6 @@ std::optional<std::string> http_request(const std::string& method, const std::st
                                          WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          is_https ? WINHTTP_FLAG_SECURE : 0));
     if (!request) return std::nullopt;
-
-    const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                            SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-    WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS,
-                     const_cast<DWORD*>(&sec_flags), sizeof(sec_flags));
 
     std::wstring wh;
     for (const auto& h : headers) {

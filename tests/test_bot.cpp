@@ -470,5 +470,31 @@ int main() {
         assert(rate_guard.allow(2001, 3001, true, false, 1400));
     }
 
+    {
+        qlume::LoopGuard guard({60, 20, 2, 10});
+        assert(guard.allow(1, 2, false, true, 100));
+        assert(guard.allow(1, 2, false, true, 200));
+        qlume::BotEngine bot(50, 100, 2);
+        IncomingMessage msg;
+        msg.type = MessageType::kGroup;
+        msg.self_id = 99;
+        msg.peer_id = 1;
+        msg.sender_id = 2;
+        msg.message_id = 42;
+        msg.text = "然后呢";
+        assert(!bot.is_followup(msg));
+        bot.mark_answered(qlume::BotEngine::session_key(msg));
+        assert(bot.is_followup(msg));
+        msg.sender_id = 3;
+        assert(!bot.is_followup(msg));
+        msg.mentioned = true;
+        std::atomic<int> count{0};
+        bot.set_merge_callback([&](const auto&) { ++count; });
+        bot.on_message(msg);
+        bot.recall({true, 1, 42, 3});
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        bot.stop();
+        assert(count == 0);
+    }
     return 0;
 }

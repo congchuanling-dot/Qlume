@@ -17,6 +17,20 @@ int main() {
         SessionKey group_a{MessageType::kGroup, 777};
         SessionKey group_b{MessageType::kGroup, 888};
 
+        SessionKey first{MessageType::kGroup, 777, 100};
+        SessionKey second{MessageType::kGroup, 777, 200};
+        m.record_turns(first, "只属于甲", "好的[[split]]收到");
+        m.record_turns(second, "只属于乙", "明白");
+        assert(m.window(first).back().content == "好的\n收到");
+        const auto prompt = m.build_prompt(200, second, "人格", "问题", {}, "不可信引用");
+        for (const auto& item : prompt) {
+            assert(item.content.find("只属于甲") == std::string::npos);
+            if (item.role == Role::kSystem) {
+                assert(item.content.find("不可信引用") == std::string::npos);
+            }
+        }
+        assert(prompt.back().content.find("不可信引用") != std::string::npos);
+
         // 初始为空
         assert(m.window(key).empty());
         assert(m.summary(key).empty());
@@ -98,6 +112,12 @@ int main() {
     // 重新打开同一 SQLite：会话、摘要、长期记忆都应持久化
     {
         MemoryManager reopened(dir, 4);
+        assert(reopened.window({MessageType::kGroup, 777, 100}).front().content == "只属于甲");
+        assert(reopened.window({MessageType::kGroup, 777, 200}).front().content == "只属于乙");
+        assert(!reopened.pending_sessions().empty());
+        AiClient offline("not a url", "key", "model", 1000, 0);
+        assert(!reopened.flush_pending(offline, {MessageType::kPrivate, 100}));
+        assert(!reopened.pending_sessions().empty());
         SessionKey key{MessageType::kPrivate, 100};
         SessionKey group_a{MessageType::kGroup, 777};
         assert(reopened.summary(key) == "摘要A");

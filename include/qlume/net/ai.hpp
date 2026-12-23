@@ -71,6 +71,11 @@ public:
         const std::function<void(const std::string&)>& on_delta = {},
         std::string* error = nullptr) const;
 
+    std::optional<ChatMessage> stream_completion(
+        const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
+        const std::function<void(const std::string&)>& on_delta, std::string* error,
+        const std::function<bool()>& expired = {}) const;
+
     // 带工具定义的非流式请求，返回完整的 assistant 消息（可能包含 tool_calls）
     std::optional<ChatMessage> chat_with_tools(
         const std::vector<ChatMessage>& messages,

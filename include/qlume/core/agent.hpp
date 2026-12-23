@@ -56,6 +56,7 @@ using CompletionFn = std::function<std::optional<ChatMessage>(
 std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
                                           std::vector<ChatMessage> messages,
                                           const CompletionFn& complete, int max_rounds,
-                                          const ToolContext& ctx = {});
+                                          const ToolContext& ctx = {},
+                                          const CompletionFn& fallback = {});
 
 }  // namespace qlume

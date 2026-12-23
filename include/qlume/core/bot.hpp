@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -22,8 +23,10 @@ struct SessionKey {
     MessageType type = MessageType::kUnknown;
     std::int64_t peer_id = 0;
 
+    std::int64_t actor_id = 0;  // 群内按发言者隔离任务和记忆，0 表示旧版公共会话
+
     bool operator==(const SessionKey& other) const {
-        return type == other.type && peer_id == other.peer_id;
+        return type == other.type && peer_id == other.peer_id && actor_id == other.actor_id;
     }
 };
 
@@ -42,6 +45,8 @@ struct FollowupMessage {
 
 // 一次触发（@ 机器人 / 回复机器人 / 私聊）及其后续补充消息
 struct TriggerInfo {
+    std::vector<std::int64_t> message_ids;
+    std::vector<std::int64_t> quote_ids;
     std::int64_t sender_id = 0;
     std::string sender_name;
     std::string sender_role;
@@ -59,6 +64,12 @@ struct TriggerInfo {
 
 // 防抖合并后投递给上层的任务信息（也是 MergeCallback 的参数）
 struct MergedMessage {
+    std::chrono::steady_clock::time_point received_at;
+    std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+    bool expired() const {
+        return cancelled->load() ||
+               std::chrono::steady_clock::now() - received_at > std::chrono::minutes(2);
+    }
     SessionKey key;
     std::int64_t sender_id = 0;           // 最后一次触发者 QQ（群聊时按"人"维护长期记忆）
     std::string sender_name;              // 最后一次触发者昵称
@@ -98,6 +109,9 @@ public:
     void set_merge_callback(MergeCallback cb);
 
     // 收到一条消息后的入口：触发判定 + 写入/续接防抖缓冲
+    void recall(const RecallNotice& notice);
+    bool is_followup(const IncomingMessage& msg);
+    void mark_answered(const SessionKey& key);
     void on_message(const IncomingMessage& msg);
 
     // 收到输入状态通知：对匹配私聊会话的待处理条目延长/收紧等待
@@ -132,7 +146,7 @@ private:
     std::chrono::steady_clock::time_point deadline_of(const PendingEntry& entry) const;
 
     void scheduler_loop();
-    void worker_loop();
+    void worker_loop(bool direct_only = false);
 
     int debounce_ms_;
     int debounce_max_ms_;
@@ -150,6 +164,12 @@ private:
     std::deque<MergedMessage> queue_;    // 待执行的合并任务
     std::unordered_set<SessionKey, SessionKeyHash> busy_;  // 正在处理的会话
 
+    struct Active {
+        std::vector<std::int64_t> ids;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+    };
+    std::unordered_map<SessionKey, Active, SessionKeyHash> active_;
+    std::unordered_map<SessionKey, std::chrono::steady_clock::time_point, SessionKeyHash> answered_;
     std::thread scheduler_;
     std::vector<std::thread> workers_;
     std::atomic<bool> running_{false};

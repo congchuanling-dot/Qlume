@@ -1,6 +1,7 @@
 #include "qlume/core/bot.hpp"
 
 #include <algorithm>
+#include <iostream>
 
 #include "qlume/util/string_utils.hpp"
 #include "qlume/util/validation_utils.hpp"
@@ -16,10 +17,24 @@ using Clock = std::chrono::steady_clock;
 bool entry_incomplete(const TriggerInfo& info) {
     const std::string t = trim_whitespace(info.text);
     if (t.empty()) {
-        const bool has_content = !info.image_urls.empty() || info.quoted_message_id != 0;
+        const bool has_content = !info.image_urls.empty() || !info.media.empty() ||
+                                 !info.forward_ids.empty() || info.quoted_message_id != 0;
         return !has_content;
     }
     return is_likely_incomplete(t);
+}
+
+void collect_ids(TriggerInfo& info, const IncomingMessage& msg) {
+    info.message_ids.push_back(msg.message_id);
+    const auto previous = info.quote_ids.size();
+    for (const auto& segment : msg.segments) {
+        if (segment.type == SegmentType::kReply && segment.message_id) {
+            info.quote_ids.push_back(segment.message_id);
+        }
+    }
+    if (previous == info.quote_ids.size() && msg.quoted_message_id) {
+        info.quote_ids.push_back(msg.quoted_message_id);
+    }
 }
 
 }  // namespace
@@ -32,7 +47,7 @@ bool BotEngine::should_reply(const IncomingMessage& msg) {
 }
 
 SessionKey BotEngine::session_key(const IncomingMessage& msg) {
-    return {msg.type, msg.peer_id};
+    return {msg.type, msg.peer_id, msg.type == MessageType::kGroup ? msg.sender_id : 0};
 }
 
 bool apply_typing_signal(std::chrono::steady_clock::time_point now,
@@ -81,6 +96,8 @@ BotEngine::BotEngine(int debounce_ms, int debounce_max_ms, int worker_threads,
     for (int i = 0; i < worker_threads; ++i) {
         workers_.emplace_back([this] { worker_loop(); });
     }
+    // 通用线程都在忙时，给私聊留一个独立入口。单线程模式保留严格串行。
+    if (worker_threads > 1) workers_.emplace_back([this] { worker_loop(true); });
 }
 
 BotEngine::~BotEngine() {
@@ -105,6 +122,52 @@ std::chrono::steady_clock::time_point BotEngine::deadline_of(
     return std::min(by_silence, by_cap);
 }
 
+void BotEngine::mark_answered(const SessionKey& key) {
+    if (key.type != MessageType::kGroup) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = Clock::now();
+    for (auto it = answered_.begin(); it != answered_.end();) {
+        if (it->second <= now) it = answered_.erase(it);
+        else ++it;
+    }
+    answered_[key] = now + std::chrono::seconds(25);
+}
+
+bool BotEngine::is_followup(const IncomingMessage& msg) {
+    if (msg.type != MessageType::kGroup || msg.sender_id == msg.self_id ||
+        msg.quoted_message_id != 0) return false;
+    for (const auto& segment : msg.segments) {
+        if (segment.type == SegmentType::kAt) return false;
+    }
+    const auto text = trim_whitespace(msg.text);
+    if (text != "继续" && text != "然后呢" && text != "然后呢？" &&
+        text != "为什么" && text != "为什么？" && text != "展开说说") return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = answered_.find(session_key(msg));
+    return it != answered_.end() && it->second > Clock::now();
+}
+
+void BotEngine::recall(const RecallNotice& notice) {
+    if (!notice.message_id) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto matches = [&](const SessionKey& key) {
+        return notice.is_group ? key.type == MessageType::kGroup && key.peer_id == notice.group_id
+                               : key.type == MessageType::kPrivate && key.peer_id == notice.user_id;
+    };
+    auto contains = [&](const auto& ids) {
+        return std::find(ids.begin(), ids.end(), notice.message_id) != ids.end();
+    };
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        const auto& info = it->second.entries.front().info;
+        if (matches(it->first) && (contains(info.message_ids) || contains(info.quote_ids))) {
+            it = pending_.erase(it);
+        } else ++it;
+    }
+    for (auto& [key, task] : active_) {
+        if (matches(key) && contains(task.ids)) task.cancelled->store(true);
+    }
+}
+
 void BotEngine::on_message(const IncomingMessage& msg) {
     if (!running_) return;   // 已开始停止：不再接收新消息
     const auto now = Clock::now();
@@ -119,6 +182,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     const SessionKey key = session_key(msg);
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!running_) return;
     // 1) 如果该会话中已有这个人的待处理条目，则并入作为补充发言。
     //    这样 @ 之后同一人继续发消息（不 @ 也算）可以续接同一轮提问。
     auto pit = pending_.find(key);
@@ -129,6 +193,11 @@ void BotEngine::on_message(const IncomingMessage& msg) {
         }
         if (target != nullptr) {
             auto& info = target->info;
+            if (info.message_ids.size() >= 32 || info.text.size() + msg.text.size() > 65536) {
+                std::cerr << "[bot] 补充消息超出单轮上限\n";
+                return;
+            }
+            collect_ids(info, msg);
             if (!msg.text.empty()) {
                 if (!info.text.empty()) info.text += "\n";
                 info.text += msg.text;
@@ -161,7 +230,12 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     if (!trigger) return;
 
     // 3) 创建新的触发条目
+    if (pending_.size() + busy_.size() >= 256) {
+        std::cerr << "[bot] 队列已满\n";
+        return;
+    }
     PendingEntry entry;
+    collect_ids(entry.info, msg);
     entry.info.sender_id = msg.sender_id;
     entry.info.sender_name = msg.sender_name;
     entry.info.sender_role = msg.sender_role;
@@ -252,64 +326,34 @@ void BotEngine::scheduler_loop() {
                 ++it;
                 continue;
             }
-            // 同一轮只合并同一个发送者的条目：不同人的问题分开处理，避免答非所问
-            std::int64_t target_sender = 0;
-            bool found_due = false;
-            for (const auto& e : it->second.entries) {
-                if (deadline_of(e) <= now) {
-                    target_sender = e.info.sender_id;
-                    found_due = true;
-                    break;
-                }
-            }
-            if (!found_due) {
+            auto& entry = it->second.entries.front();
+            if (deadline_of(entry) > now) {
                 ++it;
                 continue;
             }
-
-            std::vector<PendingEntry> due;
-            std::vector<PendingEntry> remain;
-            for (auto& e : it->second.entries) {
-                if (e.info.sender_id == target_sender && deadline_of(e) <= now) {
-                    due.push_back(std::move(e));
-                } else {
-                    remain.push_back(std::move(e));
-                }
-            }
-
             MergedMessage task;
             task.key = it->first;
-            auto earliest = due.front().started_at;
-            for (const auto& e : due) {
-                if (e.started_at < earliest) earliest = e.started_at;
-            }
+            task.received_at = entry.started_at;
             task.debounce_wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        now - earliest)
-                                        .count();
-            for (const auto& e : due) {
-                task.triggers.push_back(e.info);
-                if (!task.text.empty() && !e.info.text.empty()) task.text += "\n";
-                task.text += e.info.text;
-                task.image_urls.insert(task.image_urls.end(), e.info.image_urls.begin(),
-                                       e.info.image_urls.end());
-                task.media.insert(task.media.end(), e.info.media.begin(), e.info.media.end());
-                task.forward_ids.insert(task.forward_ids.end(), e.info.forward_ids.begin(),
-                                        e.info.forward_ids.end());
-            }
-            const auto& last = due.back().info;
-            task.sender_id = last.sender_id;
-            task.sender_name = last.sender_name;
-            task.sender_role = last.sender_role;
-            task.message_id = last.message_id;
-            task.quoted_message_id = last.quoted_message_id;
+                now - entry.started_at).count();
+            auto& info = entry.info;
+            task.sender_id = info.sender_id;
+            task.sender_name = info.sender_name;
+            task.sender_role = info.sender_role;
+            task.message_id = info.message_id;
+            task.quoted_message_id = info.quoted_message_id;
+            task.text = info.text;
+            task.image_urls = std::move(info.image_urls);
+            task.media = std::move(info.media);
+            task.forward_ids = std::move(info.forward_ids);
+            auto ids = info.message_ids;
+            ids.insert(ids.end(), info.quote_ids.begin(), info.quote_ids.end());
+            active_[task.key] = {std::move(ids), task.cancelled};
+            task.triggers.push_back(std::move(info));
             queue_.push_back(std::move(task));
             busy_.insert(it->first);
             dispatched = true;
-            if (remain.empty()) it = pending_.erase(it);
-            else {
-                it->second.entries = std::move(remain);
-                ++it;
-            }
+            it = pending_.erase(it);
         }
 
         if (dispatched) {
@@ -334,26 +378,39 @@ void BotEngine::scheduler_loop() {
     }
 }
 
-void BotEngine::worker_loop() {
+void BotEngine::worker_loop(bool direct_only) {
     std::unique_lock<std::mutex> lock(mutex_);
+    const auto direct = [](const auto& item) { return item.key.type == MessageType::kPrivate; };
     while (true) {
-        work_cv_.wait(lock, [this] { return !running_ || !queue_.empty(); });
+        work_cv_.wait(lock, [&] {
+            if (!running_) return true;
+            if (direct_only) return std::any_of(queue_.begin(), queue_.end(), direct);
+            return !queue_.empty();
+        });
         if (!running_) break;
 
-        MergedMessage task = std::move(queue_.front());
-        queue_.pop_front();
+        auto next = queue_.begin();
+        if (direct_only || Clock::now() - next->received_at < std::chrono::seconds(2)) {
+            const auto first_private = std::find_if(queue_.begin(), queue_.end(), direct);
+            if (first_private != queue_.end()) next = first_private;
+        }
+        MergedMessage task = std::move(*next);
+        queue_.erase(next);
         ++active_workers_;
 
         lock.unlock();
         try {
-            if (on_merge_) on_merge_(task);
+            if (!task.expired() && on_merge_) on_merge_(task);
+        } catch (const std::exception& error) {
+            std::cerr << "[bot] 处理失败 " << error.what() << '\n';
         } catch (...) {
-            // 保持 Worker 存活，避免一条异常消息拖垮整个池
+            std::cerr << "[bot] 未知异常\n";
         }
         lock.lock();
 
         --active_workers_;
         busy_.erase(task.key);
+        active_.erase(task.key);
         done_cv_.notify_all();   // 唤醒等待退出的线程
         cv_.notify_all();        // 唤醒调度线程，处理该会话期间新到达的消息
     }

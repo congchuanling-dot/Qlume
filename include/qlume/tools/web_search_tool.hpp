@@ -142,9 +142,16 @@ public:
     static std::string format_results_for_prompt(const std::vector<SearchResult>& results);
 
     // 向工具注册表注册 web_search 工具（配置不可用时什么都不做）
-    void register_tools(ToolRegistry& registry) const;
+    void register_tools(ToolRegistry& registry, const AppConfig* options = nullptr) const;
+    std::optional<std::vector<SearchResult>> search_configured(
+        const std::string& query, int count, bool deep) const;
+    void configure_planning(const AppConfig& cfg);
 
 private:
+    std::shared_ptr<class SearchPlanner> planner_;
+    std::shared_ptr<class SemanticReranker> reranker_;
+    int rerank_candidates_ = 10;
+    int evidence_limit_ = 4500;
     WebSearchConfig config_;
     std::string api_key_;
     std::shared_ptr<SearchResultCache> cache_;

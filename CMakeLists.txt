@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
+if(POLICY CMP0092)
+    cmake_policy(SET CMP0092 NEW)
+endif()
 project(qlume LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -48,6 +51,7 @@ add_library(qlume_tools STATIC
     src/tools/builtin_tools.cpp
     src/tools/fetch_url_tool.cpp
     src/tools/web_search_tool.cpp
+    src/tools/search_sources.cpp
     src/tools/search_planner.cpp
     src/tools/biliscope_tool.cpp
     src/tools/repo_tool.cpp
@@ -62,6 +66,7 @@ target_link_libraries(qlume_tools PUBLIC qlume_util qlume_sqlite ws2_32)
 # 网络使用 Windows 原生 WinHTTP（winhttp.lib），无需第三方网络库
 add_executable(qlume
     src/main.cpp
+    src/conversation.cpp
     src/config.cpp
     src/persona.cpp
     src/core/onebot.cpp
@@ -138,6 +143,8 @@ add_custom_target(compile_commands ALL
 )
 
 if(MSVC)
+    # 已配置过的构建目录可能仍缓存旧版 CMake 加入的默认警告级别。
+    string(REGEX REPLACE "/W3( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
     foreach(target qlume qlume_util qlume_tools test_onebot test_bot test_memory test_group_store test_util test_agent test_tools)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
@@ -147,3 +154,9 @@ else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()
+
+enable_testing()
+foreach(test_name onebot bot memory group_store util agent tools)
+    add_test(NAME ${test_name} COMMAND test_${test_name})
+    set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endforeach()

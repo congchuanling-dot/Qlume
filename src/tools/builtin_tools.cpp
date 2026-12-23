@@ -32,7 +32,7 @@ void register_builtin_tools(ToolRegistry& registry, const AppConfig& cfg,
     }
     const WebSearchClient web_search(cfg.web_search, search_key);
     const std::size_t before_search = registry.specs().size();
-    web_search.register_tools(registry);
+    web_search.register_tools(registry, &cfg);
     if (cfg.web_search.enabled && registry.specs().size() == before_search) {
         std::cerr << "[tools] web_search 已启用但配置不完整（检查 provider / api_key_env）\n";
     }

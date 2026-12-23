@@ -1,0 +1,411 @@
+#include "qlume/conversation.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <unordered_set>
+
+#include "qlume/core/extractor.hpp"
+#include "qlume/util/string_utils.hpp"
+#include "qlume/util/time_utils.hpp"
+
+namespace qlume {
+
+namespace {
+
+// 只提前发送完整句子，保留不完整的控制标记与代码块供下次增量拼接。
+std::size_t sentence_boundary(const std::string& text, int soft_chars) {
+    if (text.size() < 20 && (soft_chars <= 0 || text.size() < static_cast<std::size_t>(soft_chars))) {
+        return 0;
+    }
+    std::size_t boundary = 0;
+    for (const std::string_view end : {"。", "！", "？", "!", "?", "；", ";", "…", "\n"}) {
+        const auto pos = text.rfind(end);
+        if (pos != std::string::npos) boundary = (std::max)(boundary, pos + end.size());
+    }
+    if (!boundary) return 0;
+    const auto prefix = text.substr(0, boundary);
+    const auto open = prefix.rfind('[');
+    if (open != std::string::npos && prefix.find(']', open) == std::string::npos) return 0;
+    if (utf8_char_count(prefix) >= 20 ||
+        (soft_chars > 0 && utf8_char_count(text) >= static_cast<std::size_t>(soft_chars))) {
+        return boundary;
+    }
+    return 0;
+}
+
+std::string build_group_context(GroupStore& store, OnebotClient& client,
+                                const AppConfig& cfg, const MergedMessage& msg,
+                                std::int64_t self_id,
+                                const std::vector<ChatMessage>& history) {
+    const std::int64_t group_id = msg.key.peer_id;
+    std::string out;
+
+    const auto git = cfg.groups.find(group_id);
+    const GroupConfig* gcfg = (git == cfg.groups.end()) ? nullptr : &git->second;
+    const bool context_enabled = gcfg == nullptr ? true : gcfg->context_enabled;
+    int context_limit = cfg.group_context_limit;
+    int max_chars = cfg.group_context_max_chars;
+    if (gcfg != nullptr) {
+        if (gcfg->context_limit > 0) context_limit = gcfg->context_limit;
+        if (gcfg->context_max_chars > 0) max_chars = gcfg->context_max_chars;
+    }
+
+    const std::string group_name = client.fetch_group_name(group_id);
+    if (!group_name.empty()) out += "【群名】" + group_name + "\n";
+
+    if (context_enabled) {
+        const auto& t = msg.triggers.front();
+        std::unordered_set<std::int64_t> seen(t.message_ids.begin(), t.message_ids.end());
+        seen.insert(t.quote_ids.begin(), t.quote_ids.end());
+        auto recent = store.recent(group_id, context_limit);
+        auto before = store.messages_before_user(group_id, t.sender_id, t.event_time,
+            t.message_seq, t.message_id, cfg.user_context_before_seconds,
+            cfg.user_context_before_count);
+        recent.insert(recent.begin(), before.begin(), before.end());
+        std::stable_sort(recent.begin(), recent.end(), [](const auto& left, const auto& right) {
+            if (left.time != right.time) return left.time < right.time;
+            return left.message_seq < right.message_seq;
+        });
+        std::string recent_lines;
+        for (const auto& m : recent) {
+            if (m.user_id == self_id || !seen.insert(m.message_id).second) continue;
+            if (resolve_sender_role(cfg, MessageType::kGroup, group_id, m.user_id) ==
+                SenderRole::kBlocked) continue;
+            if (m.user_id == msg.sender_id) {
+                auto content = m.content;
+                const auto mention = "[@" + std::to_string(self_id) + "]";
+                const auto pos = content.find(mention);
+                if (pos != std::string::npos) content.erase(pos, mention.size());
+                content = trim_whitespace(content);
+                if (std::any_of(history.begin(), history.end(), [&](const auto& turn) {
+                    return turn.role == Role::kUser && trim_whitespace(turn.content) == content;
+                })) continue;
+            }
+            recent_lines += format_group_message_line(m) + "\n";
+        }
+        if (!recent_lines.empty()) out += "【群聊记录】\n" + tail_chars(recent_lines, max_chars);
+    }
+    for (const auto& t : msg.triggers) {
+        std::string name = t.sender_name;
+        std::string role = t.sender_role;
+        // 事件未带身份/昵称时用成员信息兜底（带 TTL 缓存）
+        if (role.empty() || name.empty()) {
+            if (auto info = client.fetch_member_info(group_id, t.sender_id)) {
+                if (role.empty()) role = info->role;
+                if (name.empty()) name = info->card.empty() ? info->nickname : info->card;
+            }
+        }
+        if (name.empty()) name = std::to_string(t.sender_id);
+        const std::string role_text = role_display_name(role);
+        std::string label = name + "(QQ:" + std::to_string(t.sender_id);
+        if (!role_text.empty()) label += "，" + role_text;
+        label += ")";
+
+        out += "【当前提问者】" + label + "\n";
+
+    }
+    return out;
+}
+
+}  // namespace
+
+void RecentImages::remember(const SessionKey& key, const std::vector<std::string>& images) {
+    constexpr std::size_t kLimit = 32 * 1024 * 1024;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry& item) {
+        return item.key == key || item.expires <= now;
+    }), entries_.end());
+    std::size_t bytes = 0;
+    for (const auto& image : images) bytes += image.size();
+    if (bytes > kLimit || !bytes) return;
+    auto total = bytes;
+    for (const auto& item : entries_) total += item.bytes;
+    while (total > kLimit) {
+        total -= entries_.front().bytes;
+        entries_.pop_front();
+    }
+    entries_.push_back({key, images, now + std::chrono::minutes(2), bytes});
+}
+
+std::vector<std::string> RecentImages::lookup(const SessionKey& key, const std::string& text) {
+    if (text.find("这张图") == std::string::npos && text.find("上张图") == std::string::npos &&
+        text.find("刚才那张") == std::string::npos && text.find("刚才的图") == std::string::npos &&
+        text.find("图里") == std::string::npos && text.find("上一张") == std::string::npos) return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    while (!entries_.empty() && entries_.front().expires <= now) entries_.pop_front();
+    for (const auto& item : entries_) {
+        if (item.key == key) return item.images;
+    }
+    return {};
+}
+
+ModelInput prepare_input(const AppConfig& config, GroupStore& store, OnebotClient& client,
+                         const MergedMessage& msg, std::int64_t self_id,
+                         StickerLibrary& stickers, std::atomic<int>& media_seq,
+                         const std::vector<ChatMessage>& history) {
+    const bool is_group = msg.key.type == MessageType::kGroup;
+    std::string gctx;
+    if (is_group) gctx = build_group_context(store, client, config, msg, self_id, history);
+    std::vector<std::string> refs = msg.image_urls;
+    std::unordered_set<std::int64_t> quoted;
+    for (auto id : msg.triggers.front().quote_ids) {
+        if (msg.expired()) break;
+        if (!quoted.insert(id).second) continue;
+        if (auto info = client.fetch_quoted_message(id)) {
+            const auto who = info->sender_name.empty() ? std::to_string(info->user_id)
+                                                       : info->sender_name;
+            gctx += "【引用】" + who + "：" + info->text + "\n";
+            refs.insert(refs.end(), info->image_refs.begin(), info->image_refs.end());
+        } else gctx += "【引用读取失败】\n";
+    }
+    for (std::size_t i = 0; i < msg.forward_ids.size() && i < 2 && !msg.expired(); ++i) {
+        if (auto fwd = client.fetch_forward_content(msg.forward_ids[i])) {
+            gctx += "【合并转发内容】\n" + fwd->text + "\n";
+            refs.insert(refs.end(), fwd->image_urls.begin(), fwd->image_urls.end());
+        } else gctx += "【合并转发】内容获取失败\n";
+    }
+    const auto max_bytes = static_cast<std::size_t>((std::max)(0, config.max_image_bytes));
+    std::vector<std::string> data_urls;
+    if (refs.size() > 8) {
+        refs.resize(8);
+        gctx += "图片较多，只读取前八张。\n";
+    }
+    for (std::size_t i = 0; i < refs.size() && !msg.expired(); i += 3) {
+        std::vector<std::future<std::optional<std::string>>> batch;
+        for (auto j = i; j < refs.size() && j < i + 3; ++j) {
+            batch.push_back(std::async(std::launch::async, [&client, max_bytes, ref = refs[j]] {
+                return client.fetch_image_data_url(ref, max_bytes);
+            }));
+        }
+        for (auto& task : batch) {
+            if (auto image = task.get()) data_urls.push_back(std::move(*image));
+            else gctx += "图片下载失败，无法查看该图，请告知用户。\n";
+        }
+    }
+    // 视频/文件/语音附件：下载到临时目录后抽帧或解析文档
+    const std::string tmp_root = config.data_dir + "/tmp_media";
+    for (const auto& ref : msg.media) {
+        if (msg.expired()) break;
+        if (!config.extract.enabled) {
+            gctx += "【附件】收到媒体/文件，但解析功能未启用\n";
+            continue;
+        }
+        const auto downloaded =
+            client.download_media(ref, static_cast<std::size_t>((std::max)(0, config.extract.max_media_bytes)));
+        if (!downloaded) {
+            gctx += "【附件】媒体/文件下载失败\n";
+            continue;
+        }
+        std::string ext = "bin";
+        const std::size_t dot = downloaded->filename.find_last_of('.');
+        if (dot != std::string::npos && dot + 1 < downloaded->filename.size()) {
+            ext.clear();
+            for (std::size_t k = dot + 1; k < downloaded->filename.size() && ext.size() < 8; ++k) {
+                const unsigned char c = static_cast<unsigned char>(downloaded->filename[k]);
+                if (std::isalnum(c)) ext += static_cast<char>(std::tolower(c));
+            }
+            if (ext.empty()) ext = "bin";
+        }
+        const std::string temp_dir =
+            tmp_root + "/" + std::to_string(now_epoch_seconds()) + "_" +
+            std::to_string(media_seq.fetch_add(1));
+        std::error_code ec;
+        std::filesystem::create_directories(temp_dir, ec);
+        const std::string local_path = temp_dir + "/input." + ext;
+        {
+            std::ofstream out(local_path, std::ios::binary);
+            out.write(downloaded->bytes.data(),
+                      static_cast<std::streamsize>(downloaded->bytes.size()));
+        }
+
+        if (ref.type == SegmentType::kVideo) {
+            const auto frames =
+                extract_media_frames(local_path, temp_dir + "/frames", config.extract);
+            if (frames.ok) {
+                int added = 0;
+                for (const auto& frame : frames.frames) {
+                    if (data_urls.size() >= 8) break;
+                    std::ifstream in(frame, std::ios::binary);
+                    if (!in) continue;
+                    std::string bytes((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+                    if (bytes.empty()) continue;
+                    data_urls.push_back("data:image/jpeg;base64," +
+                                        base64_encode(bytes));
+                    ++added;
+                }
+                gctx += "【视频抽帧】已抽取 " + std::to_string(added) + " 帧\n";
+            } else {
+                gctx += "【视频抽帧失败】" + frames.error + "\n";
+            }
+        } else if (ref.type == SegmentType::kFile) {
+            const auto doc = extract_document_text(local_path, config.extract);
+            if (doc.ok && !doc.text.empty()) {
+                gctx += "【附件内容 " + downloaded->filename + "】\n" + doc.text + "\n";
+            } else {
+                gctx += "【附件解析失败】" + doc.error + "\n";
+            }
+        } else if (ref.type == SegmentType::kRecord) {
+            gctx += "【语音】收到语音消息（暂未转文字）\n";
+        }
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    const std::string sticker_catalog = stickers.catalog_text();
+    if (!sticker_catalog.empty()) gctx += sticker_catalog;
+
+    std::string persona_path = config.persona_path;
+    if (is_group) {
+        const auto git = config.groups.find(msg.key.peer_id);
+        if (git != config.groups.end() && !git->second.persona_path.empty()) {
+            persona_path = git->second.persona_path;
+        }
+    }
+    return {std::move(persona_path), std::move(gctx), std::move(data_urls)};
+}
+
+std::string answer(const AppConfig& config, OnebotClient& client, AiClient& ai,
+                   const ToolRegistry& tools, SenderRole role, const MergedMessage& msg,
+                   const std::vector<ChatMessage>& messages, StickerLibrary& stickers,
+                   const std::vector<std::string>& image_roots) {
+    const bool is_group = msg.key.type == MessageType::kGroup;
+    std::string delivered;
+    bool failed = false;
+    auto send = [&](const std::string& bubble) {
+        auto clean = strip_markdown_light(strip_noreply_markers(bubble));
+        for (const auto& segments : build_reply(clean, config.split_chars)) {
+            auto parts = resolve_reply_media(segments, stickers, image_roots,
+                static_cast<std::size_t>((std::max)(0, config.max_image_bytes)));
+            if (parts.empty()) continue;
+            if (!delivered.empty() && config.bubble_interval_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(config.bubble_interval_ms));
+            }
+            if (msg.expired()) return;
+            if (is_group && delivered.empty() && msg.message_id) {
+                parts.insert(parts.begin(), {ReplySegment::Kind::kReply,
+                                             std::to_string(msg.message_id)});
+            }
+            // 回执超时无法判断网关是否已投递，避免重发造成重复消息。
+            const bool ok = is_group ?
+                client.send_group_msg(msg.key.peer_id, parts, config.send_timeout_ms) :
+                client.send_private_msg(msg.key.peer_id, parts, config.send_timeout_ms);
+            if (!ok) {
+                failed = true;
+                return;
+            }
+            if (!delivered.empty()) delivered += "\n";
+            for (const auto& part : parts) {
+                switch (part.kind) {
+                    case ReplySegment::Kind::kText: delivered += part.data; break;
+                    case ReplySegment::Kind::kReply: break;
+                    case ReplySegment::Kind::kAt: delivered += "@" + part.data; break;
+                    case ReplySegment::Kind::kImage: delivered += "[图片]"; break;
+                    default: delivered += "[表情]"; break;
+                }
+            }
+        }
+    };
+
+    // 流式读取与等待 QQ 回执分离。单个任务只有一个发送者，保证分片顺序。
+    const int limit = config.max_bubbles > 0 ? config.max_bubbles : 6;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::string> bubbles;
+    bool done = false;
+    auto publish = [&](std::string text) {
+        std::lock_guard<std::mutex> lock(mutex);
+        bubbles.push_back(std::move(text));
+        cv.notify_one();
+    };
+    auto sender = std::async(std::launch::async, [&] {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return done || !bubbles.empty(); });
+            if (bubbles.empty()) return;
+            auto bubble = std::move(bubbles.front());
+            bubbles.pop_front();
+            lock.unlock();
+            if (!failed && !msg.expired()) send(bubble);
+        }
+    });
+    auto finish = [&] {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+        }
+        cv.notify_one();
+        sender.get();
+    };
+    std::string error;
+    int emitted = 0;
+    std::optional<std::string> reply;
+    try {
+        auto expired = [&] { return msg.expired() || ai.cancelled(); };
+        auto complete = [&](const auto& conversation, const auto& specs)
+            -> std::optional<ChatMessage> {
+            if (expired()) return std::nullopt;
+            std::string pending;
+            auto delta = [&](const std::string& chunk) {
+                pending += chunk;
+                while (emitted < limit - 1 && !is_noreply(pending)) {
+                    const auto marker = pending.find("[[split]]");
+                    const bool explicit_split = marker != std::string::npos;
+                    const auto pos = explicit_split ? marker :
+                        sentence_boundary(pending, config.bubble_soft_chars);
+                    if ((!explicit_split && !pos) ||
+                        count_occurrences(pending.substr(0, pos), "```") % 2) break;
+                    auto bubble = trim_whitespace(pending.substr(0, pos));
+                    pending.erase(0, pos + (explicit_split ? 9 : 0));
+                    if (!bubble.empty()) {
+                        publish(std::move(bubble));
+                        ++emitted;
+                    }
+                }
+            };
+            auto result = ai.stream_completion(conversation, specs, delta, &error, expired);
+            if (expired()) return std::nullopt;
+            if (!result && !emitted && !specs.empty() &&
+                (error.find("HTTP 400") == 0 || error.find("HTTP 422") == 0 ||
+                 error == "AI 流意外中断")) {
+                // 部分兼容服务只支持非流式工具请求。
+                return ai.chat_with_tools(conversation, specs, &error);
+            }
+            if (result && result->tool_calls.empty()) result->content = std::move(pending);
+            return result;
+        };
+        auto fallback = [&](const auto& conversation, const auto&) -> std::optional<ChatMessage> {
+            if (expired() || emitted) return std::nullopt;
+            auto text = ai.chat(conversation, &error);
+            if (!text) return std::nullopt;
+            return ChatMessage{Role::kAssistant, *text, {}, {}, {}};
+        };
+        const ToolContext context{is_group ? msg.key.peer_id : 0, msg.sender_id, role};
+        reply = run_agent_loop(tools, messages, complete, config.agent_max_tool_rounds,
+                               context, fallback);
+        if (reply && !is_noreply(*reply) && !expired()) {
+            for (auto& text : split_chat_bubbles(*reply, limit - emitted, config.bubble_soft_chars)) {
+                publish(std::move(text));
+            }
+        }
+    } catch (...) {
+        finish();
+        throw;
+    }
+    finish();
+    if (!reply && !msg.expired() && !ai.cancelled()) {
+        std::cerr << "[ai] " << error << '\n';
+        const auto confirmed = delivered;
+        if (!failed) {
+            send(confirmed.empty() ? "这次请求失败了，请稍后重试。" : "回复中断了，请重试。");
+        }
+        return confirmed;
+    }
+    return delivered;
+}
+
+}  // namespace qlume

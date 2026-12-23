@@ -242,5 +242,22 @@ int main() {
         assert(reg.execute("fetch_url", "{}", prefetched) == "ok");
     }
 
+    {
+        ToolRegistry registry;
+        ToolSpec spec;
+        spec.name = "lookup";
+        registry.register_tool(spec, [](const auto&, const auto&) { return "已有证据"; });
+        auto call = [](const auto&, const auto&) -> std::optional<ChatMessage> {
+            ChatMessage response;
+            response.tool_calls.push_back({"one", "lookup", "{}"});
+            return response;
+        };
+        auto fallback = [](const auto& history, const auto& specs) -> std::optional<ChatMessage> {
+            assert(specs.empty());
+            assert(history.back().role == Role::kTool);
+            return ChatMessage{Role::kAssistant, history.back().content};
+        };
+        assert(run_agent_loop(registry, {}, call, 1, {}, fallback).value() == "已有证据");
+    }
     return 0;
 }

@@ -73,12 +73,12 @@ std::string ToolRegistry::execute(const std::string& name,
 std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
                                           std::vector<ChatMessage> messages,
                                           const CompletionFn& complete, int max_rounds,
-                                          const ToolContext& ctx) {
+                                          const ToolContext& ctx, const CompletionFn& fallback) {
     if (max_rounds < 1) max_rounds = 1;
     const auto visible_specs = tools.specs_for(ctx);
     for (int round = 0; round < max_rounds; ++round) {
         const auto reply = complete(messages, visible_specs);
-        if (!reply) return std::nullopt;
+        if (!reply) break;
         if (reply->tool_calls.empty()) return reply->content;
 
         ChatMessage assistant;
@@ -95,6 +95,10 @@ std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
             tool_msg.tool_call_id = call.id;
             messages.push_back(std::move(tool_msg));
         }
+    }
+    if (fallback) {
+        const auto answer = fallback(messages, {});
+        if (answer && answer->tool_calls.empty()) return answer->content;
     }
     return std::nullopt;
 }

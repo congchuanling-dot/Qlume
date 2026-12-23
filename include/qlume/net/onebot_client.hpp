@@ -72,7 +72,8 @@ public:
     bool send_raw(const std::string& text);
 
     // 下载图片（file 为 image 段的 file 标识或 url）并转成 base64 data URL；失败返回 nullopt
-    std::optional<std::string> fetch_image_data_url(const std::string& file) const;
+    std::optional<std::string> fetch_image_data_url(
+        const std::string& file, std::size_t max_bytes = 4194304) const;
 
     // 拉取被引用（回复）消息中的图片并转 base64 data URL；message_id 为被引用消息 id
     // 注意：message_id 为有符号值，负值合法，只有 0 才视为无效

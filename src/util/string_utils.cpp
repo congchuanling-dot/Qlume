@@ -7,6 +7,32 @@
 
 namespace qlume {
 
+std::size_t utf8_char_count(const std::string& text) {
+    std::size_t n = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+std::size_t utf8_char_bytes(unsigned char lead) {
+    if ((lead & 0x80) == 0) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+std::string tail_chars(const std::string& text, int count) {
+    if (count <= 0) return text;
+    auto start = text.size();
+    while (start > 0 && count > 0) {
+        --start;
+        if ((static_cast<unsigned char>(text[start]) & 0xc0) != 0x80) --count;
+    }
+    return text.substr(start);
+}
+
 namespace {
 
 // 判断 text[pos] 是否是可断句标点的起点，返回其占用字节数（0 表示不是）
