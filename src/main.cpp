@@ -96,7 +96,7 @@ int main(int argc, char* argv[]) try {
 
     const auto cfg = qlume::load_config("config/config.json");
     if (!cfg) {
-        std::cerr << "无法加载配置 config/config.json（先复制 example 并填写）\n";
+        std::cerr << "无法加载配置，请检查 config/config.json 和同目录的本地覆盖文件。\n";
         return 1;
     }
     const auto err = qlume::validate_config(*cfg);
@@ -114,7 +114,10 @@ int main(int argc, char* argv[]) try {
         const auto& media = cfg->features.media;
         std::cout << "config check OK\n"
                   << "speech config (offline): ASR=" << (qlume::can_transcribe(media) ? "on" : "off")
-                  << " TTS=" << (qlume::can_synthesize(media) ? "on" : "off") << '\n';
+                  << " TTS=" << (qlume::can_synthesize(media) ? "on" : "off") << '\n'
+                  << "guest permissions (config): voice="
+                  << (media.guest_voice_enabled() ? "on" : "off")
+                  << " image_generation=" << (media.allow_guest ? "on" : "off") << '\n';
         return 0;
     }
 

@@ -152,7 +152,8 @@
       "image_model": "",
       "voice": "alloy",
       "timeout_ms": 20000,
-      "allow_guest": false
+      "allow_guest": false,
+      "allow_guest_voice": false
     },
     "mcp": {
       "url": "",

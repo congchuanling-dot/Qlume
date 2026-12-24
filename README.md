@@ -86,7 +86,9 @@ cmake --build --preset win64
 python -m pip install -r scripts/requirements-voice.txt
 ```
 
-Qlume 会读取 `VOLC_ASR_API_KEY`，语音合成优先读 `VOLC_TTS_API_KEY`，未设置时复用识别密钥。无需启动 Grindset，也不用把密钥复制进项目。默认只对主人和完整授权用户开放。录音与朗读文本会提交给相应语音服务，可能产生费用。已有兼容模型的配置继续生效。可将 `features.media.speech_provider` 设为 `off` 关闭语音。更多参数见[媒体服务](docs/operations.md#阶段九--媒体服务)。
+Qlume 会读取 `VOLC_ASR_API_KEY`，语音合成优先读 `VOLC_TTS_API_KEY`，未设置时复用识别密钥。无需启动 Grindset，也不用把密钥复制进项目。录音与朗读文本会提交给相应语音服务，可能产生费用。已有兼容模型的配置继续生效。可将 `features.media.speech_provider` 设为 `off` 关闭语音。
+
+默认只有主人和完整授权用户能用语音。想让普通用户在私聊和群里都能发录音、听回复，可在 `config/media.local.json` 写入 `{"allow_guest_voice": true}`，再运行 `.\start.cmd restart`。这个开关只开放语音，绘图、后台和私人数据权限保持原样。该文件仅在本机生效，换机器时需重新配置。更多参数见[媒体服务](docs/operations.md#阶段九--媒体服务)。
 
 ## 自动记忆
 

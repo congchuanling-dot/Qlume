@@ -124,6 +124,7 @@ Qlume/
 │  ├─ persona.md             # 人格提示词（可热加载）
 │  ├─ intent_prompt.md          # 前置意图分类提示，随程序分发
 │  ├─ intent.local.json         # 仅本机覆盖开关和超时，不提交
+│  ├─ media.local.json          # 仅本机覆盖访客语音开关，不提交
 │  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
 ├─ include/qlume/            # 头文件，按 core / net / tools / util / 顶层分层
 ├─ src/                      # 实现，与头文件一一对应（tools/ 为 Agent 工具包，util/ 为通用工具）

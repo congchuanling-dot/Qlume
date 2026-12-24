@@ -121,8 +121,8 @@ std::optional<AppConfig> load_config(const std::string& path) {
             r.disable_thinking = value.value(kDisableThinking, r.disable_thinking);
         };
         if (j.contains(config_keys::kIntentRouter)) configure_router(j.at(config_keys::kIntentRouter));
-        const auto local_path = path.substr(0, path.find_last_of("/\\") + 1) + "intent.local.json";
-        if (const auto local = read_file_text(local_path)) {
+        const auto config_dir = path.substr(0, path.find_last_of("/\\") + 1);
+        if (const auto local = read_file_text(config_dir + "intent.local.json")) {
             configure_router(nlohmann::json::parse(*local));
         }
         const auto rr_it = j.find(config_keys::kRerank);
@@ -281,11 +281,21 @@ std::optional<AppConfig> load_config(const std::string& path) {
             f.media.voice = media.value(kVoice, f.media.voice);
             f.media.timeout_ms = media.value(kTimeoutMs, f.media.timeout_ms);
             f.media.allow_guest = media.value(kAllowGuest, false);
+            f.media.allow_guest_voice = media.value(kAllowGuestVoice, false);
             const auto mcp = node.value(kMcp, nlohmann::json::object());
             f.mcp.url = mcp.value(kUrl, std::string{});
             f.mcp.api_key_env = mcp.value(kApiKeyEnv, std::string{});
             f.mcp.timeout_ms = mcp.value(kTimeoutMs, f.mcp.timeout_ms);
             f.mcp.tools = mcp.value(kTools, std::vector<std::string>{});
+        }
+        // 旧配置可能没有 features。本机只允许覆盖访客语音，不接受其他权限或服务地址。
+        if (const auto local = read_file_text(config_dir + "media.local.json")) {
+            const auto node = nlohmann::json::parse(*local);
+            using config_keys::kAllowGuestVoice;
+            if (node.size() != 1 || !node.contains(kAllowGuestVoice) ||
+                !node.at(kAllowGuestVoice).is_boolean())
+                return std::nullopt;
+            cfg.features.media.allow_guest_voice = node.at(kAllowGuestVoice).get<bool>();
         }
         return cfg;
     } catch (const nlohmann::json::exception&) {

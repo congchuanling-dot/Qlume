@@ -273,6 +273,7 @@ inline constexpr char kTtsModel[] = "tts_model";
 inline constexpr char kImageModel[] = "image_model";
 inline constexpr char kVoice[] = "voice";
 inline constexpr char kAllowGuest[] = "allow_guest";
+inline constexpr char kAllowGuestVoice[] = "allow_guest_voice";
 inline constexpr char kTools[] = "tools";
 inline constexpr char kUrl[] = "url";
 inline constexpr char kEmbedding[] = "embedding";

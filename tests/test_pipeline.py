@@ -304,10 +304,14 @@ def main():
             media = cfg["features"]["media"]
             cfg["features"]["media"] = {}
             config_path.write_text(json.dumps(cfg), encoding="utf8")
+            # 老配置单独启用访客语音，覆盖豆包和前置意图分流两条链路。
+            (root / "config/media.local.json").write_text(
+                json.dumps({"allow_guest_voice": True}), encoding="utf8")
             launch("restart")
             assert first.close_code is not None
             voice_flow.after_restart(connections.get(timeout=5), model)
             cfg["features"]["media"] = media
+            cfg["features"]["group_denied"]["889"] = ["reply_with_voice"]
             cfg["intent_router"].update(enabled=True, timeout_ms=1000, disable_thinking=True)
             cfg["max_history"] = 8
             config_path.write_text(json.dumps(cfg), encoding="utf8")

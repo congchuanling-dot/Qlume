@@ -720,6 +720,7 @@ void test_config_loading_new_fields() {
                 "max_retries": 4
             },
             "owner_qq": [1001, -2],
+            "features": {"media": {"allow_guest_voice": true}},
             "full_access_qq": [1002],
             "allowed_groups": [500],
             "allowed_users": [3003],
@@ -804,6 +805,7 @@ void test_config_loading_new_fields() {
         assert(cfg->ai.timeout_ms == 12345);
         assert(cfg->ai.max_retries == 4);
         assert(cfg->owner_qq.size() == 2 && cfg->owner_qq[0] == 1001 && cfg->owner_qq[1] == -2);
+        assert(cfg->features.media.guest_voice_enabled() && !cfg->features.media.allow_guest);
         assert(cfg->full_access_qq.size() == 1 && cfg->full_access_qq[0] == 1002);
         assert(cfg->allowed_groups.size() == 1 && cfg->allowed_groups[0] == 500);
         assert(cfg->allowed_users.size() == 1 && cfg->allowed_users[0] == 3003);
@@ -927,6 +929,30 @@ void test_config_loading_new_fields() {
         assert(cfg->owner_qq.empty() && cfg->full_access_qq.empty());
         assert(cfg->allowed_groups.empty() && cfg->allowed_users.empty());
         assert(cfg->ignored_users.empty());
+        assert(!cfg->features.media.guest_voice_enabled());
+    }
+    // 语音单独放行不会授予绘图、主人或完整授权身份，旧版的总开关继续有效。
+    {
+        MediaConfig legacy;
+        legacy.allow_guest = true;
+        assert(legacy.guest_voice_enabled());
+        const auto local = base + "/media.local.json";
+        std::ofstream(local) << R"({"allow_guest_voice":true})";
+        const auto cfg = load_config(base + "/minimal.json");
+        assert(cfg && cfg->features.media.guest_voice_enabled());
+        assert(!cfg->features.media.allow_guest);
+        assert(resolve_sender_role(*cfg, MessageType::kPrivate, 42, 42) == SenderRole::kGuest);
+        assert(resolve_sender_role(*cfg, MessageType::kGroup, 9, 42) == SenderRole::kGuest);
+        std::ofstream(local) << R"({"allow_guest_voice":false})";
+        const auto off = load_config(base + "/config.json");
+        assert(off && !off->features.media.guest_voice_enabled());
+        for (const auto* invalid : {R"({"allow_guest_voice":"true"})",
+                                    R"({"allow_guest_voice":1})",
+                                    R"({"allow_guest_voice":true,"allow_guest":true})",
+                                    R"({"owner_qq":[42]})", "{}", "{bad"}) {
+            std::ofstream(local) << invalid;
+            assert(!load_config(base + "/minimal.json"));
+        }
     }
     std::filesystem::remove_all(base, ec);
 }

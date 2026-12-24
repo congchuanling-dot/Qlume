@@ -43,6 +43,8 @@ def classify(handler, body):
         p.update(intent="digest", count=25, reply="voice", source="念给我听")
     elif q == "我想看一棵松树的插画":
         p.update(intent="draw", quote="一棵松树", source=q)
+    elif q == "用 MCP 天气":
+        p.update(intent="mcp", source=q)
     elif q == "半个钟头后叫我喝水":
         p.update(intent="reminder", source=q)
     elif q == "陪我坐坐好吗":
@@ -59,13 +61,15 @@ def classify(handler, body):
         p.update(reply="read", source="不存在", quote="早上好")
     elif q == "请联网找一份报告":
         p.update(search="forbidden")
-    handler.send_response(200)
-    handler.end_headers()
     content = "{" if q == "模型坏格式" else json.dumps(p, ensure_ascii=False)
     try:
+        handler.send_response(200)
+        handler.end_headers()
         handler.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-        pass
+        # 这两个用例会主动断开请求，可能在模拟服务写响应头时就已退出。
+        if q not in ("分类太慢", "取消这次识别"):
+            raise
 
 
 def respond(body, delta, question):
@@ -124,14 +128,18 @@ def exercise(ws, model, cfg, root):
                                 self_id=99, user_id=user, group_id=group, message_id=seq,
                                 time=int(time.time()), sender=dict(nickname="tester"), message=parts)))
 
-    def receive(expected):
+    def receive(expected, user=31, group=0):
         action = json.loads(ws.recv(timeout=8))
+        if group:
+            assert action["action"] == "send_group_msg" and int(action["params"]["group_id"]) == group
+        else:
+            assert action["action"] == "send_private_msg" and int(action["params"]["user_id"]) == user
         parts = action["params"]["message"]
         if expected in ("record", "image"):
             assert [p["type"] for p in parts] == [expected], str(parts)[:120]
         else:
-            if action["action"] == "send_group_msg":
-                assert parts[0] == dict(type="at", data=dict(qq="31"))
+            if group:
+                assert parts[0] == dict(type="at", data=dict(qq=str(user)))
             assert expected in parts[-1]["data"]["text"], parts
         ws.send(json.dumps(dict(status="ok", retcode=0, echo=action["echo"])))
         time.sleep(.08)
@@ -139,7 +147,7 @@ def exercise(ws, model, cfg, root):
     def check(text, expected, **kw):
         n = len(model.classified)
         ask(text, **kw)
-        receive(expected)
+        receive(expected, kw.get("user", 31), kw.get("group", 0))
         assert len(model.classified) == n + 1, text
 
     def silent():
@@ -157,7 +165,19 @@ def exercise(ws, model, cfg, root):
     assert not any(c.get("stream") for c in model.calls[n:])
     check("随口说点什么我听听", "record")
     check("想听一段测试", "模拟失败回退")
-    check("帮我道声早安，台词是早上好", "正常文字", user=32)
+    # 普通用户能直接朗读和回听本人上一句，换个人或换群时没有上一句。
+    check("帮我道声早安，台词是早上好", "record", user=42)
+    check("念刚才那句", "record", user=42)
+    n = len(model.spoken)
+    check("念刚才那句", "你想听哪一句", user=43)
+    check("念刚才那句", "你想听哪一句", user=42, group=888)
+    check("帮我道声早安，台词是早上好", "正常文字", user=42, group=889)
+    assert len(model.spoken) == n
+    check("随口说点什么我听听", "record", user=42, group=888)
+    check("", "正常文字", user=42, record=True, group=888)
+    assert model.classified[-1]["current"] == "识别测试语音"
+    check("我想看一棵松树的插画", "这边暂时用不了画图", user=42)
+    check("用 MCP 天气", "这边用不了 MCP", user=42)
     check("", "正常文字", record=True)
     assert model.classified[-1]["current"] == "识别测试语音"
     check("这俩城市哪个更适合旅行", "巴黎和伦敦", group=789)
@@ -173,9 +193,11 @@ def exercise(ws, model, cfg, root):
     silent()
     assert model.classified[-1]["candidate"]
     check("我错过了群里啥，念给我听", "record", group=789)
+    check("我错过了群里啥，念给我听", "record", group=789, user=42)
     check("我想看一棵松树的插画", "image")
     check("半个钟头后叫我喝水", "半小时")
-    check("你自己看要不要查", "可选搜索完成")
+    check("半个钟头后叫我喝水", "半小时", user=42)
+    check("你自己看要不要查", "可选搜索完成", user=42)
     before = len(model.requests_seen)
     check("离线限定，别联网", "正常文字")
     check("请联网找一份报告", "正常文字")
@@ -191,6 +213,14 @@ def exercise(ws, model, cfg, root):
     silent()
     with closing(sqlite3.connect(db_path)) as db:
         db.row_factory = sqlite3.Row
+        assert admin.change(db, dict(action="switch", name="media", paused=True))
+        db.commit()
+        before_pause = len(model.spoken), model.extensions.count("/v1/audio/transcriptions")
+        check("帮我道声早安，台词是早上好", "正常文字", user=42)
+        ask("", user=42, record=True)
+        receive("我这边还听不了语音", user=42)
+        assert before_pause == (len(model.spoken), model.extensions.count("/v1/audio/transcriptions"))
+        assert admin.change(db, dict(action="switch", name="media", paused=False))
         assert admin.change(db, dict(action="switch", name="tools", paused=True))
         db.commit()
         check("确认下当地实时预报", "暂时查不到")
@@ -216,4 +246,5 @@ def exercise(ws, model, cfg, root):
         if os.environ.get("QLUME_TEST_SNAPSHOT"):
             with closing(sqlite3.connect(os.environ["QLUME_TEST_SNAPSHOT"])) as dest:
                 db.backup(dest)
+    print("PASS guest voice, group controls, replay isolation, media pause, image and MCP restrictions")
     print("PASS routed intent, follow-ups, search, voice, reminders, image, fallback and review")

@@ -129,7 +129,10 @@ struct MediaConfig {
     std::string image_model;
     std::string voice = "alloy";
     int timeout_ms = 20000;
-    bool allow_guest = false;
+    bool allow_guest = false;        // 兼容原有语音和绘图一起开放的配置
+    bool allow_guest_voice = false;  // 单独开放语音识别和语音回复
+
+    bool guest_voice_enabled() const { return allow_guest || allow_guest_voice; }
 };
 
 struct McpConfig {

@@ -97,33 +97,33 @@ def test_protocol():
 
 
 def after_restart(ws, model):
-    def turn(mid, text, record=False):
+    def turn(mid, text, record=False, user=31):
         msg = [dict(type="text", data=dict(text=text))]
         if record:
             # 先单独 @，过了普通补充等待时间后发一条没有 @ 的语音。
             ws.send(json.dumps(dict(post_type="message", message_type="group",
-                                    self_id=99, user_id=31, group_id=321, message_id=499,
+                                    self_id=99, user_id=user, group_id=321, message_id=499,
                                     time=int(time.time()), message=[
                                         dict(type="at", data=dict(qq="99")),
                                         dict(type="text", data=dict(text=" "))])))
             time.sleep(1.25)
             msg = [dict(type="record", data=dict(file_id="voice"))]
         ws.send(json.dumps(dict(post_type="message", message_type="group" if record else "private",
-                                self_id=99, user_id=31, group_id=321, message_id=mid,
+                                self_id=99, user_id=user, group_id=321, message_id=mid,
                                 time=int(time.time()), message=msg)))
         result = json.loads(ws.recv(timeout=12))
         ws.send(json.dumps(dict(status="ok", retcode=0, echo=result["echo"])))
         parts = result["params"]["message"]
         if record:
-            assert len(parts) == 2 and parts[0] == dict(type="at", data=dict(qq="31"))
+            assert len(parts) == 2 and parts[0] == dict(type="at", data=dict(qq=str(user)))
             return parts[1]
         assert len(parts) == 1
         return parts[0]
 
     assert "重启后检查" in turn(500, "我的提醒")["data"]["text"]
-    assert turn(501, "", True)["data"]["text"] == "语音已收到"
+    assert turn(501, "", record=True, user=42)["data"]["text"] == "语音已收到"
     assert model.extensions.count("/mock-tts") == 0
-    for segment in (turn(502, "朗读一下晚安"), turn(504, "你用语音给我发个早上好")):
+    for segment in (turn(502, "朗读一下晚安"), turn(504, "你用语音给我发个早上好", user=42)):
         assert segment["type"] == "record", str(segment)[:120]
         value = segment["data"]["file"]
         assert value.startswith("base64://") and base64.b64decode(value[9:]) == audio(24000)

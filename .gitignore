@@ -10,6 +10,7 @@ vcpkg_installed/
 # 本地配置（含真实密钥，勿提交）
 config/config.json
 config/intent.local.json
+config/media.local.json
 
 # 运行时数据
 data/

@@ -275,12 +275,15 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     };
     if (msg.expired()) return false;
 
-    const bool allow_media = !paused.count("media") && (role != SenderRole::kGuest || media.allow_guest);
+    const bool media_active = !paused.count("media");
+    const bool speech_allowed = media_active &&
+        tool_allowed_for_role(role, media.guest_voice_enabled());
     // 直接发来的语音转为本人本轮输入。转发、附件和引用始终只作参考资料。
     int records = 0;
     for (const auto& ref : msg.media) {
         if (ref.type != SegmentType::kRecord) continue;
-        if (!allow_media || !can_transcribe(media)) return respond("我这边还听不了语音，打字跟我说吧。");
+        if (!speech_allowed || !can_transcribe(media))
+            return respond("我这边还听不了语音，打字跟我说吧。");
         if (++records > 3 || msg.expired()) return respond("语音有点多，咱们一次发三段以内吧。");
         const auto begin = Clock::now();
         const auto file = client_.download_media(ref, 12 * 1024 * 1024);
@@ -304,7 +307,7 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
                        msg.forward_ids.empty() && msg.media.empty();
     const bool semantic = cfg_.intent_router.enabled;
     auto ctx = tool_context(scope, role, false, paused, trace);
-    const bool voice_available = allow_media && can_synthesize(media) && !msg.text.empty() &&
+    const bool voice_available = speech_allowed && can_synthesize(media) && !msg.text.empty() &&
         std::find(ctx.disabled.begin(), ctx.disabled.end(), kVoiceReply) == ctx.disabled.end();
     const auto decision = classify(msg, history, paused.count("intent") != 0, plain,
                                    voice_available, trace);
@@ -315,7 +318,8 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     const bool veto = semantic ? choice.search == SearchMode::kForbidden : forbids_network(msg.text);
     if (veto && request.intent == ChatIntent::kMcp) request = {};
     if (request.intent == ChatIntent::kDraw) {
-        if (!allow_media) return respond("这边暂时用不了画图，咱们先打字聊吧。");
+        if (!media_active || !tool_allowed_for_role(role, media.allow_guest))
+            return respond("这边暂时用不了画图，咱们先打字聊吧。");
         if (request.argument.empty()) return respond("想画点什么？");
         trace.route = "image";
         trace.prep = since(started);
