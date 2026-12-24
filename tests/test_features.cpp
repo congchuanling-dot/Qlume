@@ -4,7 +4,13 @@
 #include <filesystem>
 #include <mutex>
 
-#include "qlume/core/commands.hpp"
+#include <sqlite3.h>
+#include "qlume/util/time_utils.hpp"
+
+#include "qlume/core/intent.hpp"
+#include "qlume/core/memory.hpp"
+#include "qlume/core/reminders.hpp"
+#include "qlume/core/voice_reply.hpp"
 #include "qlume/net/extensions.hpp"
 #include "qlume/tools/search_planner.hpp"
 #include "qlume/tools/web_search_tool.hpp"
@@ -25,9 +31,28 @@ void test_intent() {
     assert(plan_turn("那第二个呢", false, false, true).guidance.find("上一轮") != std::string::npos);
     assert(cosine(vectorize("爱好"), vectorize("喜欢")) > 0.99);
     assert(cosine(vectorize(""), vectorize("短句")) == 0);
-    assert(parse_command("10分钟后提醒我喝水").args == "10分钟 喝水");
-    assert(parse_command("他说10分钟后提醒我").name.empty());
-    assert(parse_command("/提醒 1h 回家").name == "/提醒");
+    assert(local_weekday(*parse_local_time("2026-12-23 17:30")) == "周三");
+    assert(parse_local_time("2028-02-29T14:00:00"));
+    assert(!parse_local_time("2026-02-29 09:10:00"));
+    assert(!parse_local_time("2026-12-23 24:00"));
+    assert(!parse_local_time("2026-12-23 09:10:30Z"));
+    assert(understand_request("总结一下群聊消息", true).intent == ChatIntent::kDigest);
+    assert(understand_request("请帮我总结最近 17 条群消息", true).argument == "17");
+    assert(understand_request("群里刚才聊了什么？", true).intent == ChatIntent::kDigest);
+    assert(understand_request("总结一下群聊消息", false).intent == ChatIntent::kChat);
+    assert(understand_request("不要总结一下群聊消息", true).intent == ChatIntent::kChat);
+    assert(understand_request("总结一下这篇文章", true).intent == ChatIntent::kChat);
+    // 回复方式不靠前缀判断，整句原话交给模型。
+    assert(understand_request("你用语音给我发个早上好", true).intent == ChatIntent::kChat);
+    assert(understand_request("用语音回复我，Hello!", false).intent == ChatIntent::kChat);
+    assert(understand_request("朗读一下这个功能怎么实现的？", false).intent == ChatIntent::kChat);
+    assert(understand_request("帮我画一张小狗", false).argument == "小狗");
+    for (auto text : {"/总结 50", "/规划 任务", "/风格 简洁", "/记住 喜好", "/收藏 资料"}) {
+        assert(understand_request(text, true).intent == ChatIntent::kChat);
+    }
+    MediaConfig disabled;
+    disabled.speech_provider = "off";
+    assert(!can_transcribe(disabled) && !can_synthesize(disabled));
     AppConfig cfg;
     cfg.onebot.ws_url = "ws://localhost";
     cfg.onebot.access_token = "test";
@@ -42,6 +67,26 @@ void test_intent() {
     assert(!validate_config(cfg).empty());
     cfg.features.mcp.url = "http://127.0.0.1:1/";
     assert(validate_config(cfg).empty());
+}
+
+void test_voice_mode() {
+    const std::string input = "你用语音给我发个早上好";
+    assert(voice_reply_spec().name == kVoiceReply);
+    ChatMessage reply{Role::kAssistant, "普通回答"};
+    assert(!voice_reply_text(reply, input));
+    reply.tool_calls.push_back({"a", kVoiceReply, R"({"source":"用语音给我发个","text":"早上好"})"});
+    assert(voice_reply_text(reply, input) == "早上好");
+    assert(!voice_reply_text(reply, "刚才你说什么？"));
+    assert(!voice_reply_text(reply, ""));
+    reply.tool_calls.push_back({"b", "manage_reminder", "{}"});
+    assert(!voice_reply_text(reply, input));
+    reply.tool_calls.resize(1);
+    for (const auto& bad : {"bad json", "{}", R"({"source":"语音","text":""})",
+                            R"({"source":"语音","text":"[at:123]早上好"})",
+                            R"({"source":"语音","text":"早上好","user_id":42})"}) {
+        reply.tool_calls.front().arguments = bad;
+        assert(!voice_reply_text(reply, input));
+    }
 }
 
 void test_agent() {
@@ -136,6 +181,127 @@ void test_agent() {
     assert(build_evidence_pack({a, b}, 1500).find("javascript") == std::string::npos);
 }
 
+void test_semantic_reminders() {
+    using Json = nlohmann::json;
+    const std::string dir = "build/.test_reminder_migration";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto file = dir + "/qlume.db";
+    const Scope scope{31, 321};
+    const auto now = *parse_local_time("2026-12-23 22:00:00");
+    // 旧数据库的任务不能因增加到点文案而丢失。
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(file.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_exec(raw,
+        "CREATE TABLE reminders(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,"
+        "group_id INTEGER,due INTEGER,content TEXT,state TEXT);"
+        "INSERT INTO reminders VALUES(1,31,321,88,'旧任务','pending');",
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    {
+        ActivityStore db(file);
+        auto old = db.claim(90);
+        assert(old && format_notification(*old) == "到点啦，旧任务");
+        db.finish(old->id, true);
+
+        ToolRegistry tools;
+        register_reminder_tool(tools);
+        const auto input = "我眯一会，过半个钟头喊我";
+        const Json create{{"action", "create"}, {"source", "过半个钟头喊我"},
+                          {"task", "起床"}, {"delay_seconds", 1800},
+                          {"notification", "醒醒，睡了半小时啦。"}};
+        ToolContext ctx;
+        ctx.group_id = 321;
+        ctx.user_id = 31;
+        ctx.role = SenderRole::kGuest;
+        ReminderTurn turn(db, scope, input);
+        ctx.reminders = &turn;
+        ctx.disabled = {kReminderTool};
+        assert(tools.specs_for(ctx).empty());
+        assert(tools.execute(kReminderTool, create.dump(), ctx).find("权限不足") != std::string::npos);
+        ctx.disabled.clear();
+        ctx.expired = [] { return true; };
+        tools.execute(kReminderTool, create.dump(), ctx);
+        assert(db.pending(scope).empty());
+        ctx.expired = {};
+
+        // 其他用户或工具输出的内容不能授权当前会话的写操作。
+        ReminderTurn unrelated(db, scope, "推荐一首歌");
+        unrelated.execute(create, now);
+        assert(db.pending(scope).empty());
+        ToolSpec reader;
+        reader.name = "read";
+        reader.parallel_read = reader.allow_guest = true;
+        tools.register_tool(reader, [&](const auto&, const auto&) { return std::string(input); });
+        int round = 0;
+        auto injected = [&](const auto&, const auto& specs) -> std::optional<ChatMessage> {
+            ChatMessage reply;
+            if (++round == 1) reply.tool_calls.push_back({"1", "read", "{}"});
+            else if (round == 2) {
+                assert(specs.size() == 1 && specs.front().name == "read");
+                reply.tool_calls.push_back({"2", kReminderTool, create.dump()});
+            } else reply.content = "没有操作";
+            return reply;
+        };
+        assert(run_agent_loop(tools, {}, injected, 3, ctx) == "没有操作");
+        assert(db.pending(scope).empty());
+
+        for (const Json& bad : {Json(0), Json(-1), Json(2592001), Json("10"), Json(1.5)}) {
+            auto args = create;
+            args["delay_seconds"] = bad;
+            ReminderTurn invalid(db, scope, input);
+            invalid.execute(args, now);
+            assert(invalid.awaiting_details());
+        }
+        auto args = create;
+        args["local_time"] = "2026-12-24 09:30";
+        ReminderTurn(db, scope, input).execute(args, now);
+        args.erase("delay_seconds");
+        args["local_time"] = "2026-12-23 21:00";
+        ReminderTurn(db, scope, input).execute(args, now);
+        assert(db.pending(scope).empty());
+
+        ReminderTurn question(db, scope, "等会儿叫我");
+        question.execute({{"source", "等会儿叫我"}, {"action", "clarify"}}, now);
+        assert(question.awaiting_details() && db.pending(scope).empty());
+        auto result = turn.execute(create, now);
+        assert(result.find("22:30:00") != std::string::npos && !turn.fallback().empty());
+        assert(turn.execute(create, now + 60) == result);
+        auto jobs = db.pending(scope);
+        assert(jobs.size() == 1 && jobs.front().due == now + 1800);
+        assert(format_notification(jobs.front()) == "醒醒，睡了半小时啦。");
+        const auto id = jobs.front().id;
+        assert(!db.reschedule({32, 321}, id, now + 1));
+        assert(!db.reschedule({31, 322}, id, now + 1));
+        ReminderTurn change(db, scope, "那个再往后挪十分钟");
+        change.execute({{"source", "往后挪十分钟"}, {"action", "list"}}, now);
+        change.execute({{"source", "往后挪十分钟"}, {"action", "reschedule"},
+                        {"id", id}, {"shift_seconds", 600},
+                        {"notification", "该起床啦。"}}, now);
+        assert(db.pending(scope).front().due == now + 2400);
+        assert(db.pending(scope).front().notification == "该起床啦。");
+        ReminderTurn other(db, {32, 321}, "取消");
+        other.execute({{"source", "取消"}, {"action", "cancel"}, {"id", id}}, now);
+        assert(db.pending(scope).size() == 1);
+        ReminderTurn cancel(db, scope, "不用喊我了");
+        cancel.execute({{"source", "不用喊我了"}, {"action", "list"}}, now);
+        cancel.execute({{"source", "不用喊我了"}, {"action", "cancel"}, {"id", id}}, now);
+        assert(db.pending(scope).empty());
+        args["local_time"] = "2026-12-24 09:30";
+        ReminderTurn(db, scope, input).execute(args, now);
+        assert(db.pending(scope).front().due == *parse_local_time("2026-12-24 09:30:00"));
+    }
+    {
+        ActivityStore db(file);
+        assert(db.pending(scope).size() == 1);
+        assert(!db.claim(now + 60));
+        auto job = db.claim(*parse_local_time("2026-12-24 09:30"));
+        assert(job && format_notification(*job) == "醒醒，睡了半小时啦。");
+        assert(!db.claim(now + 86400));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 void test_persistence() {
     const std::string dir = "build/.test_features";
     std::filesystem::remove_all(dir);
@@ -147,11 +313,6 @@ void test_persistence() {
         ActivityStore db(dir + "/qlume.db");
         const auto scope = memory.fact_scope(key);
         assert(scope == "group:42#游戏");
-        assert(db.set_style(s, "简洁") && !db.set_style(s, "未知"));
-        assert(db.style({11, 42}) == "默认");
-        assert(db.switch_topic(s, "游戏"));
-        assert(!db.switch_topic(s, "游戏#默认"));
-        assert(db.topic({11,42}).empty() && db.topic({10,43}).empty());
         assert(memory.edit_fact(10, scope, 0, "平时喜欢滑雪"));
         assert(memory.edit_fact(10, scope, 0, "住在广州"));
         auto hit = memory.retrieve(10, "爱好", 1, scope);
@@ -179,16 +340,10 @@ void test_persistence() {
         assert(memory.edit_fact(10, scope, id, "改成游泳"));
         assert(memory.retrieve(10, "水下运动", 1, scope, embed).front().id == id);
         assert(batch == 3);
-        assert(db.save_note(10, "计算机硬件"));
-        assert(db.notes(10, "电脑", 1).size() == 1);
-        assert(db.notes(11, "电脑", 1).empty());
-        assert(!db.delete_note(11, 1));
-        auto run = [&](const std::string& text) {
-            return local_command(parse_command(text), key, s, memory, db, 100, {}).value();
-        };
-        assert(run("/知识").find("私聊") != std::string::npos);
-        assert(run("/提醒 -1s bad").find("例如") != std::string::npos);
-        assert(run("5秒后提醒我出发").find("已安排") != std::string::npos);
+        ReminderTurn turn(db, s, "五秒后喊我出发");
+        auto created = turn.execute({{"action", "create"}, {"source", "五秒后喊我出发"},
+                                    {"delay_seconds", 5}, {"task", "出发"}}, 100);
+        assert(created.find("创建成功") != std::string::npos);
         auto task = db.pending(s).at(0);
         assert(task.due == 105 && task.text == "出发");
         assert(!db.cancel({10, 43}, task.id));
@@ -204,7 +359,6 @@ void test_persistence() {
     {
         MemoryManager memory(dir, 2);
         ActivityStore db(dir + "/qlume.db");
-        assert(db.topic(s) == "游戏" && db.style(s) == "简洁");
         assert(memory.summary(key) == "只属于游戏");
         assert(memory.window(key).size() == 2);
         assert(memory.snapshot(10, memory.fact_scope(key)).size() == 2);
@@ -212,8 +366,6 @@ void test_persistence() {
         assert(db.claim(130)->id == due);
         db.finish(due, true);
         assert(!db.claim(200) && db.pending(s).empty());
-        assert(db.switch_topic(s, ""));
-        assert(db.topics(s).size() == 1 && db.topic(s).empty());
     }
     std::filesystem::remove_all(dir);
 }
@@ -221,6 +373,8 @@ void test_persistence() {
 
 int main() {
     test_intent();
+    test_voice_mode();
     test_agent();
+    test_semantic_reminders();
     test_persistence();
 }

@@ -44,6 +44,7 @@ inline constexpr char kName[] = "name";
 inline constexpr char kUrl[] = "url";
 inline constexpr char kFile[] = "file";
 inline constexpr char kId[] = "id";
+inline constexpr char kBase64[] = "base64";
 inline constexpr char kOutFormat[] = "out_format";
 }  // namespace onebot_keys
 
@@ -220,6 +221,10 @@ inline constexpr char kFullAccessQq[] = "full_access_qq";
 inline constexpr char kAllowedGroups[] = "allowed_groups";
 inline constexpr char kAllowedUsers[] = "allowed_users";
 inline constexpr char kIgnoredUsers[] = "ignored_users";
+inline constexpr char kIntentRouter[] = "intent_router";
+inline constexpr char kColdTimeoutMs[] = "cold_timeout_ms";
+inline constexpr char kHistoryTurns[] = "history_turns";
+inline constexpr char kDisableThinking[] = "disable_thinking";
 inline constexpr char kQueryPlanner[] = "query_planner";
 inline constexpr char kRerank[] = "rerank";
 inline constexpr char kEvidence[] = "evidence";
@@ -262,6 +267,7 @@ inline constexpr char kOwnerOnly[] = "owner_only";
 inline constexpr char kGroupDenied[] = "group_denied";
 inline constexpr char kMedia[] = "media";
 inline constexpr char kMcp[] = "mcp";
+inline constexpr char kSpeechProvider[] = "speech_provider";
 inline constexpr char kAsrModel[] = "asr_model";
 inline constexpr char kTtsModel[] = "tts_model";
 inline constexpr char kImageModel[] = "image_model";
@@ -271,6 +277,61 @@ inline constexpr char kTools[] = "tools";
 inline constexpr char kUrl[] = "url";
 inline constexpr char kEmbedding[] = "embedding";
 }  // namespace config_keys
+
+namespace intent_keys {
+inline constexpr char kTopic[] = "topic";
+inline constexpr char kVariants[] = "variants";
+inline constexpr char kSteps[] = "steps";
+inline constexpr char kIntent[] = "intent";
+inline constexpr char kSearch[] = "search";
+inline constexpr char kQuery[] = "query";
+inline constexpr char kDeep[] = "deep";
+inline constexpr char kReply[] = "reply";
+inline constexpr char kQuote[] = "quote";
+inline constexpr char kSource[] = "source";
+inline constexpr char kCount[] = "count";
+inline constexpr char kFollowup[] = "followup";
+inline constexpr char kEmotion[] = "emotion";
+inline constexpr char kLength[] = "length";
+inline constexpr char kConfidence[] = "confidence";
+inline constexpr char kMemory[] = "memory";
+inline constexpr char kCurrent[] = "current";
+inline constexpr char kHistory[] = "history";
+inline constexpr char kGroup[] = "group";
+inline constexpr char kMedia[] = "media";
+inline constexpr char kCandidate[] = "candidate";
+inline constexpr char kDate[] = "date";
+inline constexpr char kThinking[] = "thinking";
+}  // namespace intent_keys
+
+namespace voice_keys {
+inline constexpr char kType[] = "type";
+inline constexpr char kProperties[] = "properties";
+inline constexpr char kRequired[] = "required";
+inline constexpr char kDescription[] = "description";
+inline constexpr char kExtra[] = "additionalProperties";
+inline constexpr char kSource[] = "source";
+inline constexpr char kText[] = "text";
+}  // namespace voice_keys
+
+namespace reminder_keys {
+inline constexpr char kAction[] = "action";
+inline constexpr char kSource[] = "source";
+inline constexpr char kSeconds[] = "delay_seconds";
+inline constexpr char kShift[] = "shift_seconds";
+inline constexpr char kAt[] = "local_time";
+inline constexpr char kTask[] = "task";
+inline constexpr char kNotification[] = "notification";
+inline constexpr char kId[] = "id";
+inline constexpr char kType[] = "type";
+inline constexpr char kDescription[] = "description";
+inline constexpr char kEnum[] = "enum";
+inline constexpr char kProperties[] = "properties";
+inline constexpr char kRequired[] = "required";
+inline constexpr char kExtra[] = "additionalProperties";
+inline constexpr char kMinimum[] = "minimum";
+inline constexpr char kMaximum[] = "maximum";
+}  // namespace reminder_keys
 
 namespace extension_keys {
 inline constexpr char kJsonrpc[] = "jsonrpc";

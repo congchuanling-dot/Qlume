@@ -11,7 +11,7 @@ struct ProcessResult {
     bool timed_out = false;
     bool output_truncated = false;
     int exit_code = -1;
-    std::string output;   // stdout + stderr 合并输出
+    std::string output;   // 传入二进制输入时只收 stdout，否则合并 stderr
 };
 
 // 运行外部只读 CLI（如 git / bili），合并捕获 stdout/stderr，带超时与输出上限。
@@ -19,6 +19,7 @@ struct ProcessResult {
 ProcessResult run_process(const std::string& executable,
                           const std::vector<std::string>& args,
                           int timeout_ms = 10000,
-                          std::size_t max_output_bytes = 256 * 1024);
+                          std::size_t max_output_bytes = 256 * 1024,
+                          const std::string& input = {});
 
 }  // namespace qlume

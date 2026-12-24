@@ -8,12 +8,40 @@
 #include "qlume/util/http_utils.hpp"
 #include "qlume/util/json_keys.hpp"
 #include "qlume/util/string_utils.hpp"
+#include "qlume/util/process_utils.hpp"
 
 namespace qlume {
 namespace {
 
 using Json = nlohmann::json;
 using namespace extension_keys;
+
+bool use_volc(const MediaConfig& cfg) {
+    return cfg.speech_provider == "volcengine" ||
+           (cfg.speech_provider == "auto" && cfg.asr_model.empty() && cfg.tts_model.empty());
+}
+
+bool configured(const char* name) {
+    const auto* value = std::getenv(name);
+    return value && *value;
+}
+
+bool enabled(const char* name) {
+    const auto* value = std::getenv(name);
+    if (!value) return true;
+    const auto flag = to_lower(trim_whitespace(value));
+    return flag != "false" && flag != "0" && flag != "no" && flag != "off";
+}
+
+// 语音协议独立于主模型。密钥由适配进程从环境中读取，不传递到命令行。
+std::optional<std::string> volc_speech(const MediaConfig& cfg, const std::string& mode,
+                                       const std::string& input, std::size_t limit) {
+    auto result = run_process(cfg.python_bin, {"-X", "utf8", "scripts/volc_voice.py", mode},
+                              65000, limit, input);
+    if (!result.started || result.timed_out || result.output_truncated || result.exit_code ||
+        result.output.empty()) return std::nullopt;
+    return std::move(result.output);
+}
 
 bool authenticate(std::vector<HttpHeader>& headers, const std::string& env) {
     if (env.empty()) return true;
@@ -126,9 +154,25 @@ private:
 
 }  // namespace
 
+bool can_transcribe(const MediaConfig& cfg) {
+    if (cfg.speech_provider == "off") return false;
+    if (!use_volc(cfg))
+        return !cfg.asr_model.empty() && (cfg.api_key_env.empty() || configured(cfg.api_key_env.c_str()));
+    return enabled("ASR_ENABLED") && configured("VOLC_ASR_API_KEY");
+}
+
+bool can_synthesize(const MediaConfig& cfg) {
+    if (cfg.speech_provider == "off") return false;
+    if (!use_volc(cfg))
+        return !cfg.tts_model.empty() && (cfg.api_key_env.empty() || configured(cfg.api_key_env.c_str()));
+    return enabled("TTS_ENABLED") && (configured("VOLC_TTS_API_KEY") || configured("VOLC_ASR_API_KEY"));
+}
+
 std::optional<std::string> transcribe(const MediaConfig& cfg, const std::string& bytes) {
     const auto ext = audio_format(bytes);
-    if (cfg.asr_model.empty() || ext.empty() || bytes.size() > 12 * 1024 * 1024) return std::nullopt;
+    if (!can_transcribe(cfg) || ext.empty() || bytes.size() > 12 * 1024 * 1024)
+        return std::nullopt;
+    if (use_volc(cfg)) return volc_speech(cfg, "asr", bytes, 16000);
     std::string boundary = "----QlumeAudioPart";
     while (bytes.find(boundary) != std::string::npos && boundary.size() < 60) boundary += "a";
     if (bytes.find(boundary) != std::string::npos) return std::nullopt;
@@ -147,7 +191,12 @@ std::optional<std::string> transcribe(const MediaConfig& cfg, const std::string&
 }
 
 std::optional<std::string> synthesize(const MediaConfig& cfg, const std::string& text) {
-    if (cfg.tts_model.empty() || text.empty() || text.size() > 6000) return std::nullopt;
+    if (!can_synthesize(cfg) || text.empty() || utf8_char_count(text) > 500) return std::nullopt;
+    if (use_volc(cfg)) {
+        const auto audio = volc_speech(cfg, "tts", text, 6 * 1024 * 1024 + 44);
+        if (!audio || audio_format(*audio) != "wav") return std::nullopt;
+        return "base64://" + base64_encode(*audio);
+    }
     const Json body{{kModel, cfg.tts_model}, {kInput, text}, {kVoice, cfg.voice}, {kResponseFormat, "mp3"}};
     const auto bytes = media_post(cfg, "/audio/speech", body.dump(), 6 * 1024 * 1024);
     if (!bytes || audio_format(*bytes).empty()) return std::nullopt;

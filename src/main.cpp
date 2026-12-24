@@ -22,9 +22,11 @@
 #include "qlume/core/onebot.hpp"
 #include "qlume/core/policy.hpp"
 #include "qlume/net/ai.hpp"
+#include "qlume/net/extensions.hpp"
 #include "qlume/net/onebot_client.hpp"
 #include "qlume/runtime.hpp"
 #include "qlume/tools/web_search_tool.hpp"
+#include "qlume/net/intent_router.hpp"
 #include "qlume/util/time_utils.hpp"
 
 // Ctrl+C 优雅退出：控制台信号处理只置标志，由主线程完成收尾
@@ -104,7 +106,15 @@ int main(int argc, char* argv[]) try {
     }
 
     if (check_only) {
-        std::cout << "config check OK\n";
+        if (cfg->intent_router.enabled) {
+            const qlume::IntentRouter router(*cfg);
+            std::cout << "intent router (offline): "
+                      << (router.available() ? "ready" : "fallback") << '\n';
+        }
+        const auto& media = cfg->features.media;
+        std::cout << "config check OK\n"
+                  << "speech config (offline): ASR=" << (qlume::can_transcribe(media) ? "on" : "off")
+                  << " TTS=" << (qlume::can_synthesize(media) ? "on" : "off") << '\n';
         return 0;
     }
 
@@ -324,7 +334,8 @@ int main(int argc, char* argv[]) try {
         if (msg->type == qlume::MessageType::kGroup) {
             const auto record = qlume::to_group_message(*msg);
             if (record.group_id > 0 && record.message_id != 0) store.append(record);
-            if (bot.is_followup(*msg)) msg->reply_to_bot = true;
+            auto* candidate = cfg->intent_router.enabled ? &msg->intent_candidate : nullptr;
+            if (bot.is_followup(*msg, candidate)) msg->reply_to_bot = true;
             // 群聊防机器人互刷：只拦截会触发回复的消息
             if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg) &&
                 qlume::intervention(msg->text) != qlume::Intervention::kStop) {

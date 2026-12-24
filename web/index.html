@@ -14,7 +14,7 @@
       <a class="brand" href="#overview"><img src="/mark.svg" width="36" height="36" alt="">Qlume</a>
       <nav aria-label="管理菜单">
         <a href="#overview">运行概览</a><a href="#traces">请求追踪</a>
-        <a href="#work">任务与知识</a><a href="#control">服务管理</a>
+        <a href="#intents">意图追踪</a><a href="#work">定时提醒</a><a href="#control">服务管理</a>
       </nav>
       <span id="health" class="badge">正在连接</span>
     </div>
@@ -54,12 +54,23 @@
         <div id="requests" class="scroll"></div>
       </article>
     </section>
+    <section id="intents" hidden>
+      <div class="metrics" id="intentStats"></div>
+      <article>
+        <div class="caption"><h2>本轮判断与实际执行</h2>
+          <select id="intentFilter" aria-label="筛选意图">
+            <option value="all">全部判断</option><option value="search">调用搜索</option>
+            <option value="voice">要求语音</option><option value="fallback">降级处理</option>
+            <option value="followup">连续追问</option><option value="flagged">已标记误判</option>
+          </select>
+        </div>
+        <p id="intentNote"></p>
+        <div class="scroll" id="decisions"></div>
+      </article>
+    </section>
     <section id="work" hidden>
       <article><div class="caption"><h2>定时提醒</h2><span>按到期时间 · 最多 100 条</span></div>
         <div class="scroll" id="tasks"></div>
-      </article>
-      <article><div class="caption"><h2>个人知识库</h2><span>最近 100 条 · 仅展示摘录</span></div>
-        <div class="scroll" id="notes"></div>
       </article>
     </section>
     <section id="control" hidden>

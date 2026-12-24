@@ -1,8 +1,11 @@
 #pragma once
 
 #include "qlume/conversation.hpp"
-#include "qlume/core/commands.hpp"
+#include "qlume/core/intent.hpp"
+#include "qlume/core/memory.hpp"
+#include "qlume/core/reminders.hpp"
 #include "qlume/persona.hpp"
+#include "qlume/net/intent_router.hpp"
 
 namespace qlume {
 
@@ -17,13 +20,16 @@ public:
     void run_schedule(const std::atomic<bool>& stop);
 
 private:
+    std::optional<IntentResult> classify(const MergedMessage& msg,
+                                         const std::vector<ChatMessage>& history,
+                                         bool paused, bool plain, bool voice, TurnTrace& trace) const;
     bool turn(MergedMessage msg, std::int64_t self, TurnTrace& trace);
-    bool send(const MergedMessage& msg, ReplySegment part, TurnTrace& trace);
+    bool send(const MergedMessage& msg, ReplySegment part, TurnTrace& trace, bool first = true);
     ToolContext tool_context(Scope scope, SenderRole role, bool mcp,
                              const std::set<std::string>& paused, TurnTrace& trace) const;
-    TurnPlan prepare_plan(const MergedMessage& msg, Scope scope, ModelInput& input,
-                          const std::string& command, bool has_history,
-                          ToolContext& ctx, TurnTrace& trace) const;
+    TurnPlan prepare_plan(const MergedMessage& msg, ModelInput& input,
+                          ChatIntent intent, bool has_history,
+                          ToolContext& ctx, TurnTrace& trace, const IntentPlan* routed) const;
     std::string digest(const MergedMessage& msg, const std::string& count, std::int64_t self);
 
     const AppConfig& cfg_;
@@ -33,6 +39,7 @@ private:
     GroupStore& groups_;
     ActivityStore& db_;
     BotEngine& bot_;
+    IntentRouter router_;
     ToolRegistry tools_;
     std::unique_ptr<AiClient> fast_, vision_;
     Persona persona_;

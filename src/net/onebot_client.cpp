@@ -1,5 +1,7 @@
 #include "qlume/net/onebot_client.hpp"
 
+#include <wincrypt.h>
+
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -592,17 +594,40 @@ std::optional<DownloadedMedia> OnebotClient::download_media(const MediaRef& ref,
                                                             std::size_t max_bytes) const {
     std::string url = ref.url;
     std::string filename = ref.name;
-    if (ref.type == SegmentType::kRecord && !ref.file.empty() && !http_url_.empty()) {
-        // QQ 常见的 SILK 先交给网关转码。只接受网关返回的下载地址，不读取任意本地路径。
-        nlohmann::json req{{onebot_keys::kFile, ref.file}, {onebot_keys::kOutFormat, "mp3"}};
-        const auto resp = http_post_json(http_url_ + "/get_record", req.dump(), http_access_token_);
+    const auto& record_id = ref.file.empty() ? ref.file_id : ref.file;
+    if (ref.type == SegmentType::kRecord && !record_id.empty() && !http_url_.empty()) {
+        // SnowLuma 的 url 可能仍然指向 SILK，转好的音频放在 data.base64。
+        const auto limit = max_bytes ? (std::min)(max_bytes, std::size_t{12 * 1024 * 1024})
+                                     : 12 * 1024 * 1024;
+        nlohmann::json req{{onebot_keys::kFile, record_id}, {onebot_keys::kOutFormat, "wav"}};
+        std::vector<HttpHeader> headers{{"Content-Type", "application/json"}};
+        if (!http_access_token_.empty())
+            headers.push_back({"Authorization", "Bearer " + http_access_token_});
+        const auto resp = http_request("POST", http_url_ + "/get_record", headers, req.dump(),
+                                       15000, {limit * 2 + 8192, true});
         if (resp) {
             if (auto data = parse_action_data(*resp); data && data->is_object()) {
+                auto encoded = json_field_str(*data, onebot_keys::kBase64);
+                if (encoded.rfind("base64://", 0) == 0) encoded.erase(0, 9);
+                if (!encoded.empty()) {
+                    DWORD size = 0;
+                    const auto length = static_cast<DWORD>(encoded.size());
+                    constexpr DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT;
+                    if (!CryptStringToBinaryA(encoded.data(), length, flags, nullptr, &size,
+                                              nullptr, nullptr) || size == 0 || size > limit)
+                        return std::nullopt;
+                    std::string bytes(size, '\0');
+                    if (!CryptStringToBinaryA(encoded.data(), length, flags,
+                                              reinterpret_cast<BYTE*>(bytes.data()), &size,
+                                              nullptr, nullptr)) return std::nullopt;
+                    bytes.resize(size);
+                    return DownloadedMedia{std::move(bytes), "record.wav"};
+                }
                 auto converted = json_field_str(*data, onebot_keys::kUrl);
                 if (converted.empty()) converted = json_field_str(*data, onebot_keys::kFile);
                 if (converted.rfind("http://", 0) == 0 || converted.rfind("https://", 0) == 0) {
                     url = converted;
-                    filename = "record.mp3";
+                    filename = "record.wav";
                 }
             }
         }

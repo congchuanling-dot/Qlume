@@ -55,6 +55,7 @@ struct IncomingMessage {
     std::string sender_role;       // 群内身份：owner / admin / member / 空
     std::vector<MessageSegment> segments;  // 原始消息段
     bool mentioned = false;        // 是否 @ 了机器人
+    bool intent_candidate = false;  // 同群同人的未点名续问，待 Worker 语义确认
     bool reply_to_bot = false;     // 是否回复了机器人的消息
 };
 
@@ -150,6 +151,10 @@ struct ReplySegment {
 // 解析并分片成多条待发消息（每条是段数组）。特殊标记作为原子单元不被切断，
 // 纯文本按 limit 沿 UTF-8/标点边界分片。
 std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit);
+
+// 首条群回复携带真实的 at 段，后续气泡去掉模型重复的称呼。
+void address_group_reply(std::vector<ReplySegment>& parts, std::int64_t sender,
+                         const std::string& name, std::int64_t message_id, bool first);
 
 // 清理回复里的轻量 Markdown（粗体标记、代码围栏），保留正文
 std::string strip_markdown_light(const std::string& text);

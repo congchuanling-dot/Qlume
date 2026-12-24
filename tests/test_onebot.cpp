@@ -463,6 +463,29 @@ int main() {
                bad_at[0][0].kind == qlume::ReplySegment::Kind::kText);
     }
 
+    // 群里第一次真实 @ 提问者，后续气泡和模型重复称呼不会多发提醒。
+    {
+        using Kind = qlume::ReplySegment::Kind;
+        for (auto source : {"@测试，收到", "＠测试 收到", "[@123] 收到", "[at:123] 收到",
+                            "@123 收到", "[CQ:at,qq=123] 收到", "[at:all]收到"}) {
+            auto parts = qlume::build_reply(source, 100).front();
+            qlume::address_group_reply(parts, 123, "测试", 456, true);
+            assert(parts.size() == 2);
+            assert(parts[0].kind == Kind::kAt && parts[0].data == "123");
+            assert(parts[1].kind == Kind::kText && parts[1].data == "收到");
+        }
+        std::vector<qlume::ReplySegment> parts{{Kind::kText, "原消息"}};
+        qlume::address_group_reply(parts, 0, "", 456, true);
+        assert(parts.size() == 2 && parts[0].kind == Kind::kReply && parts[0].data == "456");
+        parts = qlume::build_reply("[at:123]第二句[at:789]", 100).front();
+        qlume::address_group_reply(parts, 123, "测试", 456, false);
+        assert(parts.size() == 2 && parts[0].data == "第二句" && parts[1].data == "789");
+        parts = {{Kind::kText, "@测试员 test@example.com"}};
+        qlume::address_group_reply(parts, 123, "测试", 0, true);
+        assert(parts.size() == 2 && parts[0].kind == Kind::kAt);
+        assert(parts[1].data == "@测试员 test@example.com");
+    }
+
     // ---- Markdown 轻量清理 ----
     {
         assert(qlume::strip_markdown_light("**你好**") == "你好");

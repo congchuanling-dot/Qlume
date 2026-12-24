@@ -132,7 +132,7 @@ std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
                                           const CompletionFn& complete, int max_rounds,
                                           const ToolContext& ctx, const CompletionFn& fallback) {
     if (max_rounds < 1) max_rounds = 1;
-    const auto visible_specs = tools.specs_for(ctx);
+    auto visible_specs = tools.specs_for(ctx);
     auto cancelled = [&] { return ctx.expired && ctx.expired(); };
     auto parallel = [&](const ToolCall& call) {
         return std::any_of(visible_specs.begin(), visible_specs.end(), [&](const auto& spec) {
@@ -145,6 +145,9 @@ std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
     };
     auto invoke = [&](const ToolCall& call) -> Result {
         if (cancelled()) return {"已取消", 0};
+        if (std::none_of(visible_specs.begin(), visible_specs.end(), [&](const auto& spec) {
+                return spec.name == call.name;
+            })) return {"本轮不允许使用这个工具，未执行。", 0};
         const auto then = std::chrono::steady_clock::now();
         auto text = tools.execute(call.name, call.arguments, ctx);
         const auto elapsed = std::chrono::steady_clock::now() - then;
@@ -178,10 +181,34 @@ std::optional<std::string> run_agent_loop(const ToolRegistry& tools,
             break;
         }
         budget -= static_cast<int>(calls.size());
+
+        // 独占工具与其他来源的结果双向隔离。执行时也按当前轮可见集复核。
+        const auto exclusive = std::find_if(visible_specs.begin(), visible_specs.end(),
+            [&](const auto& spec) {
+                return spec.exclusive && std::any_of(calls.begin(), calls.end(),
+                    [&](const auto& call) { return call.name == spec.name; });
+            });
+        if (exclusive != visible_specs.end()) {
+            if (calls.size() != 1) {
+                for (const auto& call : calls)
+                    messages.push_back({Role::kTool, "这些操作都没执行，请只调用一个工具。",
+                                        {}, {}, call.id});
+                continue;
+            }
+            const auto only = *exclusive;
+            visible_specs = {only};
+        } else {
+            visible_specs.erase(std::remove_if(visible_specs.begin(), visible_specs.end(),
+                [](const auto& spec) { return spec.exclusive; }), visible_specs.end());
+        }
         for (std::size_t i = 0; i < calls.size();) {
             if (cancelled()) return std::nullopt;
             auto append = [&](const ToolCall& call, const Result& result, bool reused) {
-                if (!reused && ctx.observe) ctx.observe(call.name, result.ms);
+                if (!reused && ctx.observe) {
+                    const bool visible = std::any_of(visible_specs.begin(), visible_specs.end(),
+                        [&](const auto& spec) { return spec.name == call.name; });
+                    ctx.observe(visible ? call.name : "blocked", result.ms);
+                }
                 messages.push_back({Role::kTool, result.text, {}, {}, call.id});
             };
             if (!parallel(calls[i])) {

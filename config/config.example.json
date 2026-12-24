@@ -56,6 +56,13 @@
   "bubble_interval_ms": 180,
   "shutdown_wait_ms": 30000,
   "agent_max_tool_rounds": 4,
+  "intent_router": {
+    "enabled": false,
+    "timeout_ms": 1500,
+    "cold_timeout_ms": 0,
+    "history_turns": 2,
+    "disable_thinking": false
+  },
   "query_planner": {
     "enabled": false,
     "api_base": "https://api.deepseek.com/v1",
@@ -139,6 +146,7 @@
     "media": {
       "api_base": "",
       "api_key_env": "QLUME_MEDIA_KEY",
+      "speech_provider": "auto",
       "asr_model": "",
       "tts_model": "",
       "image_model": "",

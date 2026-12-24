@@ -4,6 +4,7 @@ from contextlib import closing
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -12,7 +13,7 @@ import webbrowser
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-SWITCHES = {"embedding", "guest_tools", "tools", "fast", "mcp", "media", "reminders", "knowledge"}
+SWITCHES = {"intent", "embedding", "guest_tools", "tools", "fast", "mcp", "media", "reminders"}
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
 
@@ -23,23 +24,39 @@ def snapshot(db, config):
 
     health = db.execute("SELECT updated,online FROM runtime_health WHERE id=1").fetchone()
     traces = rows("SELECT * FROM turn_traces ORDER BY id DESC LIMIT 200")
+    decisions = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intent_traces'").fetchone():
+        decisions = {r["turn_id"]: r for r in rows(
+            "SELECT * FROM intent_traces WHERE turn_id IN "
+            "(SELECT id FROM turn_traces ORDER BY id DESC LIMIT 200)")}
     for trace in traces:
         trace["tools"] = json.loads(trace["tools"])
+        trace["decision"] = decisions.get(trace["id"])
     f = config.get("features", {})
     media = f.get("media", {})
     models = {"main": config["ai"]["model"], "embedding": f.get("embedding", {}).get("model"), "fast": f.get("fast", {}).get("model"),
               "vision": f.get("vision", {}).get("model"), "asr": media.get("asr_model"),
               "tts": media.get("tts_model"), "image": media.get("image_model")}
+    if config.get("intent_router", {}).get("enabled"):
+        models["intent"] = config.get("query_planner", {}).get("model")
+    speech = media.get("speech_provider", "auto")
+    if speech == "off":
+        models["asr"] = models["tts"] = None
+    elif speech == "volcengine" or (speech == "auto" and not models["asr"] and not models["tts"]):
+        def enabled(name):
+            return os.getenv(name, "true").strip().lower() not in {"false", "off", "no", "0"}
+
+        asr = bool(os.getenv("VOLC_ASR_API_KEY"))
+        tts = bool(os.getenv("VOLC_TTS_API_KEY")) or asr
+        models["asr"] = "豆包语音识别" if enabled("ASR_ENABLED") and asr else None
+        models["tts"] = "豆包语音合成" if enabled("TTS_ENABLED") and tts else None
     return {
         "online": bool(health and health["online"] and time.time() - health["updated"] < 15),
         "updated": health["updated"] if health else 0, "traces": traces, "models": models,
-        "paused": [r[0] for r in db.execute("SELECT name FROM paused_features")],
+        "paused": [r[0] for r in db.execute("SELECT name FROM paused_features") if r[0] in SWITCHES],
         "tasks": rows("SELECT id,user_id,group_id,due,content,state FROM reminders "
                       "ORDER BY state='pending' DESC, CASE WHEN state='pending' THEN due ELSE -due END LIMIT 100"),
-        "notes": rows("SELECT id,user_id,substr(content,1,160) AS excerpt,created FROM personal_notes "
-                      "ORDER BY id DESC LIMIT 100"),
         "memory": db.execute("SELECT count(*) FROM memory_facts").fetchone()[0],
-        "topics": db.execute("SELECT count(*) FROM conversation_topics").fetchone()[0],
         "pending": db.execute("SELECT count(*) FROM reminders WHERE state='pending'").fetchone()[0],
         "mcp": f.get("mcp", {}).get("tools", []),
     }
@@ -57,11 +74,12 @@ def change(db, body):
     key = body.get("id")
     if type(key) is not int or not 0 < key < 2**63:
         return False
+    if action == "flag_intent" and type(body.get("flagged")) is bool:
+        return db.execute("UPDATE intent_traces SET flagged=? WHERE turn_id=?",
+                          (int(body["flagged"]), key)).rowcount == 1
     if action == "cancel":
         return db.execute("UPDATE reminders SET state='cancelled' WHERE id=? AND state='pending'",
                           (key,)).rowcount == 1
-    if action == "delete":
-        return db.execute("DELETE FROM personal_notes WHERE id=?", (key,)).rowcount == 1
     return False
 
 
@@ -137,6 +155,9 @@ def main():
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args()
     config = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8-sig"))
+    local = ROOT / "config/intent.local.json"
+    if local.is_file():
+        config.setdefault("intent_router", {}).update(json.loads(local.read_text(encoding="utf8")))
     path = ROOT / (config.get("db_path") or str(Path(config.get("data_dir", "data")) / "qlume.db"))
     if not path.is_file():
         raise SystemExit("请先运行 start.cmd start 初始化数据库。")

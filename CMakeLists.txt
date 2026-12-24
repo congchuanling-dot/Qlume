@@ -57,12 +57,16 @@ add_library(qlume_core STATIC
     src/core/group_store.cpp
     src/core/memory.cpp
     src/core/activity.cpp
-    src/core/commands.cpp
+    src/core/reminders.cpp
+    src/core/voice_reply.cpp
+    src/core/intent_plan.cpp
+    src/core/intent_policy.cpp
+    src/net/intent_router.cpp
     src/net/onebot_client.cpp
     src/net/ai.cpp
     src/net/extensions.cpp
 )
-target_link_libraries(qlume_core PUBLIC qlume_util qlume_sqlite ws2_32)
+target_link_libraries(qlume_core PUBLIC qlume_util qlume_sqlite ws2_32 crypt32)
 
 # Agent 工具包：具体工具实现与统一注册入口（依赖 core 领域模型与 util）
 add_library(qlume_tools STATIC
@@ -86,7 +90,7 @@ target_link_libraries(qlume PRIVATE qlume_tools)
 
 enable_testing()
 set(qlume_targets qlume qlume_util qlume_core qlume_tools)
-foreach(name onebot bot memory group_store util agent tools features)
+foreach(name onebot bot memory group_store util agent tools features intent_router)
     add_executable(test_${name} tests/test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE qlume_tools)
     add_test(NAME ${name} COMMAND test_${name})
@@ -104,6 +108,7 @@ add_custom_target(compile_commands ALL
 
 if(MSVC)
     # 已配置过的构建目录可能仍缓存旧版 CMake 加入的默认警告级别。
+    string(REGEX REPLACE "/W3( |$)" " " CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
     string(REGEX REPLACE "/W3( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     # /utf-8：源码为 UTF-8 无 BOM，显式告知 MSVC，否则中文注释会触发 C4819 并导致解析错误
     foreach(target ${qlume_targets})

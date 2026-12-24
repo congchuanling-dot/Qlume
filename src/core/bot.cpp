@@ -2,7 +2,9 @@
 #include "qlume/core/intent.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iostream>
+#include <string_view>
 
 #include "qlume/util/string_utils.hpp"
 #include "qlume/util/validation_utils.hpp"
@@ -12,6 +14,24 @@ namespace qlume {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr auto kMentionWait = std::chrono::seconds(60);
+
+bool standalone_mention(const IncomingMessage& msg) {
+    if (msg.type != MessageType::kGroup || !msg.mentioned || msg.quoted_message_id) return false;
+    for (const auto& part : msg.segments) {
+        if (part.type == SegmentType::kAt && part.target_id == msg.self_id) continue;
+        if (part.type != SegmentType::kText) return false;
+    }
+    // QQ 名片后有时附带全角空格或不换行空格。
+    std::string_view rest(msg.text);
+    while (!rest.empty()) {
+        if (std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+        else if (rest.substr(0, 3) == "　") rest.remove_prefix(3);
+        else if (rest.substr(0, 2) == "\xc2\xa0") rest.remove_prefix(2);
+        else return false;
+    }
+    return true;
+}
 
 // 判断条目是否“没说完”：空文本且没有图片/引用需要继续等，
 // 文本按结尾标点、括号闭合与承接词规则判断
@@ -112,6 +132,7 @@ void BotEngine::set_merge_callback(MergeCallback cb) {
 
 std::chrono::steady_clock::time_point BotEngine::deadline_of(
     const PendingEntry& entry) const {
+    if (entry.mention_only) return entry.started_at + kMentionWait;
     if (entry.has_deadline_override) return entry.override_deadline;
     if (entry.ready_now) return entry.last_at;   // 刚补充完整，立即到期
     if (entry.awaiting_more) {
@@ -124,18 +145,19 @@ std::chrono::steady_clock::time_point BotEngine::deadline_of(
     return std::min(by_silence, by_cap);
 }
 
-void BotEngine::mark_answered(const SessionKey& key) {
+void BotEngine::mark_answered(const SessionKey& key, bool awaiting_details) {
     if (key.type != MessageType::kGroup) return;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = Clock::now();
     for (auto it = answered_.begin(); it != answered_.end();) {
-        if (it->second <= now) it = answered_.erase(it);
+        if (it->second.until <= now) it = answered_.erase(it);
         else ++it;
     }
-    answered_[key] = now + std::chrono::seconds(followup_seconds_);
+    answered_[key] = {now + std::chrono::seconds(followup_seconds_), awaiting_details};
 }
 
-bool BotEngine::is_followup(const IncomingMessage& msg) {
+bool BotEngine::is_followup(const IncomingMessage& msg, bool* candidate) {
+    if (candidate) *candidate = false;
     if (msg.type != MessageType::kGroup || msg.sender_id == msg.self_id ||
         msg.quoted_message_id != 0) return false;
     for (const auto& segment : msg.segments) {
@@ -145,9 +167,21 @@ bool BotEngine::is_followup(const IncomingMessage& msg) {
     if (intervention(msg.text) != Intervention::kNone) {
         return pending_.count(session_key(msg)) || active_.count(session_key(msg));
     }
-    if (!natural_followup(msg.text)) return false;
     auto it = answered_.find(session_key(msg));
-    return it != answered_.end() && it->second > Clock::now();
+    if (it == answered_.end() || it->second.until <= Clock::now()) return false;
+    // 正在追问时间或事项时，只接原提问者在窗口内的下一条简短补充。
+    if (it->second.awaiting_details && !msg.text.empty() && msg.text.size() <= 144) {
+        it->second.awaiting_details = false;
+        return true;
+    }
+    if (!candidate) return natural_followup(msg.text);
+    // 已经有明确的触发消息时交给原来的合并逻辑。仅一次短文本候选进入分类。
+    if (pending_.count(session_key(msg)) || msg.reply_to_bot || msg.mentioned ||
+        msg.text.empty() || msg.text.size() > 240) return false;
+    for (const auto& part : msg.segments) if (part.type != SegmentType::kText) return false;
+    *candidate = true;
+    answered_.erase(it);
+    return true;
 }
 
 void BotEngine::recall(const RecallNotice& notice) {
@@ -183,15 +217,26 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     const auto media = media_refs_of(msg);
     const auto forwards = forward_ids_of(msg);
 
-    // 非触发且无文本无图片/附件/转发的事件直接忽略（仍由上层写入群消息库）
-    if (!trigger && msg.text.empty() && urls.empty() && media.empty() && forwards.empty()) return;
+    const bool addressed_elsewhere = !trigger && (msg.quoted_message_id ||
+        std::any_of(msg.segments.begin(), msg.segments.end(), [](const auto& segment) {
+            return segment.type == SegmentType::kAt;
+        }));
+    if (!trigger && !addressed_elsewhere && msg.text.empty() && urls.empty() &&
+        media.empty() && forwards.empty()) return;
+    const bool mention_only = standalone_mention(msg);
 
     const SessionKey key = session_key(msg);
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!running_) return;
-    if (!trigger && (msg.quoted_message_id || std::any_of(msg.segments.begin(), msg.segments.end(),
-            [](const auto& segment) { return segment.type == SegmentType::kAt; }))) return;
+    auto waiting = pending_.find(key);
+    if (waiting != pending_.end() && waiting->second.entries.back().mention_only &&
+        (addressed_elsewhere || now >= deadline_of(waiting->second.entries.back()) || mention_only)) {
+        waiting->second.entries.pop_back();
+        if (waiting->second.entries.empty()) pending_.erase(waiting);
+        cv_.notify_one();
+    }
+    if (addressed_elsewhere) return;
     const auto action = intervention(msg.text);
     if (trigger && action != Intervention::kNone) {
         pending_.erase(key);
@@ -201,23 +246,19 @@ void BotEngine::on_message(const IncomingMessage& msg) {
         cv_.notify_one();
         if (action == Intervention::kStop) return;
     }
-    // 显式命令独立排队，不能把跟在命令后的聊天当成参数。
-    auto command = [](const auto& text) {
-        const auto t = trim_whitespace(text);
-        return t.rfind("/", 0) == 0 || t.find("后提醒我") != std::string::npos;
-    };
     // 1) 如果该会话中已有这个人的待处理条目，则并入作为补充发言。
     //    这样 @ 之后同一人继续发消息（不 @ 也算）可以续接同一轮提问。
     auto pit = pending_.find(key);
     if (pit != pending_.end()) {
         auto* target = &pit->second.entries.back();
-        if (target->info.sender_id == msg.sender_id && !command(msg.text) &&
-            !command(target->info.trigger_text)) {
+        if (target->info.sender_id == msg.sender_id) {
             auto& info = target->info;
             if (info.message_ids.size() >= 32 || info.text.size() + msg.text.size() > 65536) {
                 std::cerr << "[bot] 补充消息超出单轮上限\n";
                 return;
             }
+            target->mention_only = false;
+            if (trigger && !msg.intent_candidate) info.intent_candidate = false;
             collect_ids(info, msg);
             if (!msg.text.empty()) {
                 if (!info.text.empty()) info.text += "\n";
@@ -258,6 +299,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     }
     PendingEntry entry;
     collect_ids(entry.info, msg);
+    entry.info.intent_candidate = msg.intent_candidate;
     entry.info.sender_id = msg.sender_id;
     entry.info.sender_name = msg.sender_name;
     entry.info.sender_role = msg.sender_role;
@@ -265,15 +307,17 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     entry.info.quoted_message_id = msg.quoted_message_id;
     entry.info.event_time = msg.time;
     entry.info.message_seq = msg.message_seq;
-    entry.info.trigger_text = msg.text;
-    entry.info.text = msg.text;
+    entry.mention_only = mention_only;
+    if (!mention_only) {
+        entry.info.trigger_text = msg.text;
+        entry.info.text = msg.text;
+    }
     entry.info.image_urls = std::move(urls);
     entry.info.media = std::move(media);
     entry.info.forward_ids = std::move(forwards);
     entry.started_at = now;
     entry.last_at = now;
     entry.awaiting_more = entry_incomplete(entry.info);
-    entry.ready_now = command(msg.text);
     pending_[key].entries.push_back(std::move(entry));
     cv_.notify_one();
 }
@@ -351,6 +395,14 @@ void BotEngine::scheduler_loop() {
             auto& entry = it->second.entries.front();
             if (deadline_of(entry) > now) {
                 ++it;
+                continue;
+            }
+            if (entry.mention_only) {
+                // 无补充时静默过期，既不调模型，也不占用工作线程。
+                auto& entries = it->second.entries;
+                entries.erase(entries.begin());
+                if (entries.empty()) it = pending_.erase(it);
+                else ++it;
                 continue;
             }
             MergedMessage task;

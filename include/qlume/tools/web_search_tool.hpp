@@ -144,10 +144,11 @@ public:
     // 向工具注册表注册 web_search 工具（配置不可用时什么都不做）
     void register_tools(ToolRegistry& registry, const AppConfig* options = nullptr) const;
     std::optional<std::vector<SearchResult>> search_configured(
-        const std::string& query, int count, bool deep) const;
+        const std::string& query, int count, bool deep, const ToolContext* ctx = nullptr) const;
     void configure_planning(const AppConfig& cfg);
 
 private:
+    int max_queries_ = 3;
     std::shared_ptr<class SearchPlanner> planner_;
     std::shared_ptr<class SemanticReranker> reranker_;
     int rerank_candidates_ = 10;

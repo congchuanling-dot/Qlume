@@ -19,6 +19,11 @@ struct TurnTrace {
     std::string route = "local", status = "failed";
     std::int64_t debounce = 0, queue = 0, prep = 0, first = -1, model = 0, send = 0, total = 0;
     int rounds = 0;
+    std::int64_t intent_ms = 0;
+    std::string intent_status = "off", intent = "-", search = "-", reply = "-", outcome = "-";
+    std::string emotion = "-", length = "-";
+    int confidence = 0;
+    bool followup = false;
     std::vector<std::pair<std::string, std::int64_t>> tools;
 };
 
@@ -31,11 +36,7 @@ struct Reminder {
     Scope scope;
     std::int64_t due;
     std::string text;
-};
-
-struct Note {
-    std::int64_t id;
-    std::string text;
+    std::string notification;  // 到点直接发送的口语短句
 };
 
 // 独立连接。每次持锁只执行本地读写，禁止跨模型/OneBot 调用持锁。
@@ -46,17 +47,10 @@ public:
     void heartbeat(std::int64_t now, bool online);
     std::set<std::string> paused() const;
 
-    std::string style(Scope s) const;
-    bool set_style(Scope s, const std::string& style);
-    std::string topic(Scope s) const;
-    std::vector<std::string> topics(Scope s) const;
-    bool switch_topic(Scope s, const std::string& name);
-
-    bool save_note(std::int64_t user, const std::string& text);
-    bool delete_note(std::int64_t user, std::int64_t id);
-    std::vector<Note> notes(std::int64_t user, const std::string& query, int limit) const;
-
-    std::int64_t schedule(Scope s, std::int64_t due, const std::string& text);
+    std::int64_t schedule(Scope s, std::int64_t due, const std::string& text,
+                          const std::string& notification = {});
+    bool reschedule(Scope s, std::int64_t id, std::int64_t due,
+                    const std::string& notification = {});
     bool cancel(Scope s, std::int64_t id);
     std::vector<Reminder> pending(Scope s) const;
     std::optional<Reminder> claim(std::int64_t now);

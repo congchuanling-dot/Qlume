@@ -60,11 +60,16 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | tools | `tools/*.hpp/.cpp` | Agent 工具包：`register_builtin_tools` + search_group_history / fetch_url / web_search / reposcope / biliscope | core, util, config |
 | runtime | `runtime.hpp/.cpp` | 应用层装配、会话流程、模型选择、提醒投递 | core, net, tools |
 | intent | `core/intent.hpp/.cpp` | 追问、打断、意图规则、稀疏向量 | util |
-| commands | `core/commands.hpp/.cpp` | 用户指令解析与本地操作 | memory, activity |
-| activity | `core/activity.hpp/.cpp` | SQLite 性能追踪、主题、风格、知识、定时任务、暂停项 | SQLite, intent |
+| intent_plan | `core/intent_plan.hpp/.cpp` | 固定 JSON 契约、字段范围和本轮原文校验 | util |
+| intent_policy | `core/intent_policy.hpp/.cpp` | 只收紧工具权限、处理追问与语音、约束搜索 | intent, agent |
+| intent_router | `net/intent_router.hpp/.cpp` | 读取意图提示、请求有时限的分类与取消 | intent_plan, util |
+| voice_reply | `core/voice_reply.hpp/.cpp` | 模型选择语音回复的工具定义、提示词与本轮原话校验 | net/ai 类型, util |
+| reminders | `core/reminders.hpp/.cpp` | LLM 提醒工具、原文和时间校验、改期及投递文案 | activity, agent |
+| 意图评测 | `tests/eval_intent.py` 和 `tests/intent_cases.json` | 合成用例，只有显式 --live 发起模型请求 | test_intent_router |
+| activity | `core/activity.hpp/.cpp` | SQLite 性能追踪、定时任务、暂停项 | SQLite |
 | extensions | `net/extensions.hpp/.cpp` | WinHTTP 语音、图片、向量和 MCP 协议适配 | agent, util |
 | 管理台 | `scripts/admin.py`、`web/` | 回环端口鉴权、查看状态和受限管理 | Python 标准库、SQLite |
-| 知识导入 | `scripts/knowledge.py` | 本地 UTF-8 文本按段导入个人知识库 | Python 标准库、SQLite |
+| 豆包语音 | `scripts/volc_voice.py` | 通过匿名管道接收音频或文本，处理 ASR 和 TTS 协议 | Python、websockets、FFmpeg |
 | util | `util/*.hpp/.cpp` | 通用工具包：字符串/编码、JSON（含字段名常量）、时间、文件、HTTP/URL/WinHandle、进程、文本校验 | nlohmann/json, WinHTTP |
 
 依赖规则：**core 不依赖 net 的具体实现细节**；`memory` 通过 `AiClient` 声明使用网络，
@@ -80,7 +85,7 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
 | Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（群内按群号和发送者区分）（`busy_` 集合保证） |
 | 定时线程 | 写健康状态，领取到期提醒并等待回执 | 独立连接，领取完成后再投递，关闭 OneBot 前退出 |
-| 工具并发 | 每轮等待读取结果后按请求顺序装配 | 只并行显式标记的无副作用工具，MCP 串行 |
+| 工具并发 | 每轮等待读取结果后按请求顺序装配 | 只并行无副作用的只读工具，MCP 串行，提醒工具独占会话当轮 |
 | 发送 | Worker 线程调 `send_*_msg`（带 echo 等待回执） | 分片串行确认发送；`send_raw` 内部加锁 |
 
 ---
@@ -117,6 +122,8 @@ Qlume/
 ├─ config/
 │  ├─ config.example.json    # 配置模板（新增配置项必须同步这里）
 │  ├─ persona.md             # 人格提示词（可热加载）
+│  ├─ intent_prompt.md          # 前置意图分类提示，随程序分发
+│  ├─ intent.local.json         # 仅本机覆盖开关和超时，不提交
 │  └─ config.json            # 本地配置，含密钥，【禁止提交/修改】
 ├─ include/qlume/            # 头文件，按 core / net / tools / util / 顶层分层
 ├─ src/                      # 实现，与头文件一一对应（tools/ 为 Agent 工具包，util/ 为通用工具）
@@ -154,7 +161,7 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\C
 cmake --preset win64
 cmake --build --preset win64
 
-# 八个测试，全部 exit 0 才算通过
+# 九个测试，全部 exit 0 才算通过
 .\build\test_onebot.exe
 .\build\test_bot.exe
 .\build\test_memory.exe

@@ -122,6 +122,8 @@ struct ExtractToolConfig {
 struct MediaConfig {
     std::string api_base;
     std::string api_key_env;
+    std::string speech_provider = "auto";
+    std::string python_bin = "python";  // 沿用 extract.python_bin
     std::string asr_model;
     std::string tts_model;
     std::string image_model;
@@ -150,7 +152,17 @@ struct FeatureConfig {
     std::map<std::string, std::vector<std::string>> group_denied;
 };
 
+// 使用已配置的搜索规划模型及其独立密钥。未显式开启时沿用原有对话流程。
+struct IntentRouterConfig {
+    bool enabled = false;
+    int timeout_ms = 1500;
+    int cold_timeout_ms = 0;   // 0 表示和普通请求相同
+    int history_turns = 2;
+    bool disable_thinking = false;
+};
+
 struct AppConfig {
+    IntentRouterConfig intent_router;
     FeatureConfig features;
     OnebotConfig onebot;
     AiConfig ai;

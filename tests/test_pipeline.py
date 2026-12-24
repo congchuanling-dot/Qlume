@@ -1,4 +1,4 @@
-"""本机端到端测试，使用临时配置和数据库。依赖 websockets >= 14。"""
+"""本机端到端测试，使用临时配置和数据库。依赖见 scripts/requirements-voice.txt。"""
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from websockets.sync.server import serve
 
 import feature_flow
+import intent_flow
+import eval_intent
+import voice_flow
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +36,8 @@ class Model(BaseHTTPRequestHandler):
         if self.path == "/photo.png":
             self.wfile.write(b"fake photo")
             return
+        if getattr(self.server, "routed", False):
+            self.server.requests_seen.append(self.path)
         result = dict(title="weather forecast", url="https://example.org/forecast",
                       content="weather forecast fixture", engine="test")
         self.wfile.write(json.dumps(dict(results=[result])).encode())
@@ -62,8 +67,11 @@ class Model(BaseHTTPRequestHandler):
         if isinstance(question, list):
             question = question[0]["text"]
         question = question.split("【当前问题】\n")[-1]
+        if getattr(self.server, "routed", False) and body["model"] == "mock-planner":
+            intent_flow.classify(self, body)
+            return
         if "任务规划器" in messages[0]["content"]:
-            assert question == "比较天气数据"
+            assert question == "帮我规划一下比较天气数据"
             plan = {"steps": [{"goal": "检索天气", "tool": "web_search", "query": "weather"},
                               {"goal": "比较结论", "tool": "mcp_call", "query": "禁止执行"}]}
             self.send_response(200)
@@ -103,7 +111,9 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(("data:" + json.dumps(obj) + "\r\n\r\n").encode())
             self.wfile.flush()
 
-        if feature_flow.model_reply(body, delta, question):
+        if getattr(self.server, "routed", False):
+            intent_flow.respond(body, delta, question)
+        elif feature_flow.model_reply(body, delta, question):
             pass
         elif last["role"] == "tool":
             delta(content="已查到")
@@ -148,11 +158,18 @@ def exercise(ws, model):
         payload = json.dumps(event)
         ws.send([payload[:20], payload[20:]])
 
-    def receive(expected, ok=True):
+    def receive(expected, ok=True, mention=None):
         action = json.loads(ws.recv(timeout=7))
         text = "".join(part["data"]["text"] for part in action["params"]["message"]
                        if part["type"] == "text")
         assert text == expected, (text, expected)
+        parts = action["params"]["message"]
+        at = [p["data"]["qq"] for p in parts if p["type"] == "at"]
+        if mention is not None:
+            assert at == [str(mention)] and parts[0]["type"] == "at", parts
+            assert not any(p["type"] == "reply" for p in parts)
+        elif expected == "第二条" or action["action"] == "send_private_msg":
+            assert not at and not any(p["type"] == "reply" for p in parts), parts
         if ok:
             ws.send(json.dumps(dict(status="ok", retcode=0, echo=action["echo"])))
 
@@ -160,7 +177,7 @@ def exercise(ws, model):
     receive("第一条")
     receive("第二条")
     ask(2, "昨天谁说过", group=True)
-    receive("已查到")
+    receive("已查到", mention=11)
     assert model.calls[-1]["messages"][-1]["role"] == "tool"
     assert model.calls[-2]["messages"][-1]["content"].count("昨天谁说过") == 1
     assert "search_group_history" in [t["function"]["name"] for t in model.calls[-2]["tools"]]
@@ -169,13 +186,13 @@ def exercise(ws, model):
     receive("第二条", ok=False)
     time.sleep(1.3)
     ask(4, "中断", user=13)
-    receive("这次请求失败了，请稍后重试。")
+    receive("刚才没连上，等会儿再试试吧。")
     ask(5, "慢请求", user=14, group=True)
     assert model.slow.wait(4)
     ws.send(json.dumps(dict(post_type="notice", notice_type="group_recall",
                             group_id=123, user_id=14, message_id=5)))
     ask(6, "并发", user=15, group=True)
-    receive("第一条")
+    receive("第一条", mention=15)
     receive("第二条")
     model.release.set()
     time.sleep(0.3)
@@ -190,7 +207,7 @@ def exercise(ws, model):
     assert "引用内容44" in question and "引用内容45" in question
     assert not any(call["model"] == "mock-planner" for call in model.calls)
     ask(10, "查天气", user=18, group=True)
-    receive("已查到")
+    receive("已查到", mention=18)
     planner = [call for call in model.calls if call["model"] == "mock-planner"]
     assert len(planner) == 1 and planner[0]["messages"][-1]["content"] == "weather"
     assert "fixture" in model.calls[-1]["messages"][-1]["content"]
@@ -216,6 +233,8 @@ def exercise(ws, model):
 
 
 def main():
+    voice_flow.test_protocol()
+    eval_intent.cases()
     connections = Queue()
 
     def accept(ws):
@@ -225,11 +244,12 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="qlume test ") as path, \
             ThreadingHTTPServer(("127.0.0.1", 0), Model) as model, \
+            serve(voice_flow.asr, "127.0.0.1", 0, compression=None) as asr, \
             serve(accept, "127.0.0.1", 0, compression=None) as gateway:
         root = Path(path)
         (root / "config").mkdir()
         (root / "build").mkdir()
-        for name in ("start.cmd", "start.ps1", "build/qlume.exe", "config/persona.md"):
+        for name in ("start.cmd", "start.ps1", "build/qlume.exe", "config/persona.md", "config/intent_prompt.md"):
             source = os.getenv("QLUME_TEST_EXE") if name == "build/qlume.exe" else None
             shutil.copy(source or ROOT / name, root / name)
         cfg = json.loads((ROOT / "config/config.example.json").read_text(encoding="utf8"))
@@ -252,14 +272,16 @@ def main():
         shutil.copy(ROOT / "scripts/memory.py", root / "scripts")
         model.slow = Event()
         model.release = Event()
-        for server in (gateway, model):
+        shutil.copy(ROOT / "scripts/volc_voice.py", root / "scripts")
+        env = voice_flow.environment(asr.socket.getsockname()[1], model.server_port)
+        for server in (gateway, model, asr):
             Thread(target=server.serve_forever, daemon=True).start()
 
         def launch(action):
             # Windows 隐藏启动的进程可能继承测试管道；只在停止时收集输出。
             result = subprocess.run(["cmd.exe", "/d", "/c", "start.cmd", action], cwd=root,
                                     stdout=subprocess.PIPE if action == "stop" else None,
-                                    env=dict(os.environ, QLUME_TEST_MODEL="fake"),
+                                    env=env,
                                     check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
             if action == "stop":
                 assert b"pending work may have been interrupted" not in result.stdout, result.stdout
@@ -279,14 +301,27 @@ def main():
                 assert first.close_code is None
             finally:
                 config_path.write_bytes(original)
+            media = cfg["features"]["media"]
+            cfg["features"]["media"] = {}
+            config_path.write_text(json.dumps(cfg), encoding="utf8")
             launch("restart")
             assert first.close_code is not None
-            feature_flow.after_restart(connections.get(timeout=5))
+            voice_flow.after_restart(connections.get(timeout=5), model)
+            cfg["features"]["media"] = media
+            cfg["intent_router"].update(enabled=True, timeout_ms=1000, disable_thinking=True)
+            cfg["max_history"] = 8
+            config_path.write_text(json.dumps(cfg), encoding="utf8")
+            model.routed = True
+            model.requests_seen = []
+            model.classified = []
+            launch("restart")
+            intent_flow.exercise(connections.get(timeout=5), model, cfg, root)
         finally:
             model.release.set()
             launch("stop")
             model.shutdown()
             gateway.shutdown()
+            asr.shutdown()
             print((root / "build/qlume.stderr.log").read_text(encoding="utf8"))
         db = sqlite3.connect(root / "data/qlume.db")
         try:

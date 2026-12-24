@@ -1,5 +1,7 @@
 #include "qlume/core/onebot.hpp"
 
+#include <algorithm>
+#include <string_view>
 #include <nlohmann/json.hpp>
 
 #include "qlume/util/json_keys.hpp"
@@ -618,6 +620,49 @@ std::string format_group_message_line(const GroupMessage& msg) {
     if (!role.empty()) label += "，" + role;
     label += ")";
     return "[" + format_local_time(msg.time) + "] " + label + "：" + msg.content;
+}
+
+void address_group_reply(std::vector<ReplySegment>& parts, std::int64_t sender,
+                         const std::string& name, std::int64_t message_id, bool first) {
+    using Kind = ReplySegment::Kind;
+    if (parts.empty() || parts.front().kind == Kind::kRecord) return;
+    // SnowLuma 在 reply 与 at 并存时会补一次提及。只有缺失发送者时才退回引用。
+    if (sender <= 0) {
+        if (first && message_id) parts.insert(parts.begin(), {Kind::kReply, std::to_string(message_id)});
+        return;
+    }
+    const auto qq = std::to_string(sender);
+    parts.erase(std::remove_if(parts.begin(), parts.end(), [&](const auto& part) {
+        return part.kind == Kind::kAt && (part.data == qq || part.data == "all");
+    }), parts.end());
+    // 只去掉明确指向本次提问者的前缀，避免误删邮箱、正文和其他成员的名字。
+    if (!parts.empty() && parts.front().kind == Kind::kText) {
+        auto& text = parts.front().data;
+        text = trim_whitespace(text);
+        auto remove_prefix = [&](const std::string& token, bool bracketed) {
+            if (text.rfind(token, 0) != 0) return false;
+            std::string_view rest(text);
+            rest.remove_prefix(token.size());
+            bool boundary = bracketed || rest.empty();
+            for (std::string_view sep : {" ", "\t", "\n", "\r", "，", ",", "：", ":", "、", "　"}) {
+                if (rest.substr(0, sep.size()) != sep) continue;
+                rest.remove_prefix(sep.size());
+                boundary = true;
+                break;
+            }
+            if (boundary) text = trim_whitespace(std::string(rest));
+            return boundary;
+        };
+        for (const auto& label : {name, qq}) {
+            if (label.empty()) continue;
+            if (remove_prefix("[@" + label + "]", true) ||
+                remove_prefix("[CQ:at,qq=" + qq + "]", true) ||
+                remove_prefix("@" + label, false) || remove_prefix("＠" + label, false)) break;
+        }
+        if (text.empty()) parts.erase(parts.begin());
+    }
+    if (!first || parts.empty()) return;
+    parts.insert(parts.begin(), {Kind::kAt, qq});
 }
 
 std::vector<std::vector<ReplySegment>> build_reply(const std::string& text, int limit) {

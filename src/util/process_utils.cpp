@@ -59,7 +59,7 @@ bool has_batch_extension(const std::string& exe) {
 }  // namespace
 
 ProcessResult run_process(const std::string& executable, const std::vector<std::string>& args,
-                          int timeout_ms, std::size_t max_output_bytes) {
+                          int timeout_ms, std::size_t max_output_bytes, const std::string& input) {
     ProcessResult result;
     if (executable.empty()) return result;
     if (timeout_ms <= 0) timeout_ms = 10000;
@@ -79,16 +79,28 @@ ProcessResult run_process(const std::string& executable, const std::vector<std::
     if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) return result;
     SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+    // 通过匿名管道传入音频或文本，避免进入命令行、日志和临时文件。
+    HANDLE input_read = nullptr;
+    HANDLE input_write = nullptr;
+    if (!input.empty() && (!CreatePipe(&input_read, &input_write, &sa, 0) ||
+                           !SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0))) {
+        if (input_read) CloseHandle(input_read);
+        if (input_write) CloseHandle(input_write);
+        CloseHandle(read_pipe);
+        CloseHandle(write_pipe);
+        return result;
+    }
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
+    si.hStdInput = input_read ? input_read : nul;
     si.hStdOutput = write_pipe;
-    si.hStdError = write_pipe;
+    si.hStdError = input_read ? nul : write_pipe;
 
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
@@ -97,13 +109,28 @@ ProcessResult run_process(const std::string& executable, const std::vector<std::
                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CloseHandle(write_pipe);
     if (nul != INVALID_HANDLE_VALUE && nul != nullptr) CloseHandle(nul);
+    if (input_read) CloseHandle(input_read);
     if (!ok) {
+        if (input_write) CloseHandle(input_write);
         CloseHandle(read_pipe);
         return result;
     }
     result.started = true;
 
     const auto started = std::chrono::steady_clock::now();
+    std::thread writer;
+    if (input_write) {
+        writer = std::thread([input_write, &input] {
+            for (std::size_t pos = 0; pos < input.size();) {
+                DWORD sent = 0;
+                const auto chunk = (std::min)(input.size() - pos, std::size_t{65536});
+                if (!WriteFile(input_write, input.data() + pos, static_cast<DWORD>(chunk),
+                               &sent, nullptr) || !sent) break;
+                pos += sent;
+            }
+            CloseHandle(input_write);
+        });
+    }
     char buf[4096];
     bool process_done = false;
     while (true) {
@@ -141,6 +168,10 @@ ProcessResult run_process(const std::string& executable, const std::vector<std::
     }
 
     WaitForSingleObject(pi.hProcess, 1000);
+    if (writer.joinable()) {
+        CancelSynchronousIo(writer.native_handle());
+        writer.join();
+    }
     DWORD exit_code = 0;
     if (GetExitCodeProcess(pi.hProcess, &exit_code)) {
         result.exit_code = static_cast<int>(exit_code);

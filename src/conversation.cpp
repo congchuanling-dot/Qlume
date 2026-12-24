@@ -1,5 +1,8 @@
 #include "qlume/conversation.hpp"
 
+#include "qlume/core/reminders.hpp"
+#include "qlume/core/voice_reply.hpp"
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -273,7 +276,9 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                    AiClient* routed, const ToolRegistry& tools, ToolContext context,
                    const MergedMessage& msg, const std::vector<ChatMessage>& messages,
                    StickerLibrary& stickers, const std::vector<std::string>& image_roots,
-                   TurnTrace& trace, bool voice) {
+                   TurnTrace& trace, VoiceOutput output) {
+    const bool allow_voice = output == VoiceOutput::kModelChoice;
+    const bool force_voice = output == VoiceOutput::kSpeak;
     const bool is_group = msg.key.type == MessageType::kGroup;
     using Clock = std::chrono::steady_clock;
     auto ms = [](Clock::duration t) {
@@ -287,15 +292,14 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
         for (const auto& segments : build_reply(clean, config.split_chars)) {
             auto parts = resolve_reply_media(segments, stickers, image_roots,
                 static_cast<std::size_t>((std::max)(0, config.max_image_bytes)));
+            if (is_group) {
+                address_group_reply(parts, msg.sender_id, msg.sender_name, msg.message_id, delivered.empty());
+            }
             if (parts.empty()) continue;
             if (!delivered.empty() && config.bubble_interval_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(config.bubble_interval_ms));
             }
             if (msg.expired()) return;
-            if (is_group && delivered.empty() && msg.message_id) {
-                parts.insert(parts.begin(), {ReplySegment::Kind::kReply,
-                                             std::to_string(msg.message_id)});
-            }
             // 回执超时无法判断网关是否已投递，避免重发造成重复消息。
             const auto sent_at = Clock::now();
             const bool ok = is_group ?
@@ -311,7 +315,10 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                 switch (part.kind) {
                     case ReplySegment::Kind::kText: delivered += part.data; break;
                     case ReplySegment::Kind::kReply: break;
-                    case ReplySegment::Kind::kAt: delivered += "@" + part.data; break;
+                    case ReplySegment::Kind::kAt:
+                        if (!is_group || part.data != std::to_string(msg.sender_id))
+                            delivered += "@" + part.data;
+                        break;
                     case ReplySegment::Kind::kImage: delivered += "[图片]"; break;
                     default: delivered += "[表情]"; break;
                 }
@@ -351,19 +358,24 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
     };
     std::string error;
     int emitted = 0;
+    bool voice = force_voice;
     std::optional<std::string> reply;
     try {
         auto expired = [&] { return msg.expired() || primary.cancelled(); };
         auto complete = [&](const auto& conversation, const auto& specs)
             -> std::optional<ChatMessage> {
             if (expired()) return std::nullopt;
+            // 输出格式只在本轮可用，语音工具直接返回最终答复，不触发第二轮生成。
+            auto options = specs;
+            if (allow_voice) options.push_back(voice_reply_spec());
             std::string pending;
             std::vector<std::string> staged;
             auto delta = [&](const std::string& chunk) {
                 if (trace.first == -1) trace.first = ms(Clock::now() - msg.received_at);
+                // 已选语音时保留完整回答。禁止把模型前言或分段气泡提前投递成文字。
+                if (force_voice) return;
                 pending += chunk;
                 // 工具轮可能先输出解释再调用工具；确认是最终答案后再发。
-                if (voice) return;
                 while (emitted + static_cast<int>(staged.size()) < limit - 1 && !is_noreply(pending)) {
                     const auto marker = pending.find("[[split]]");
                     const bool explicit_split = marker != std::string::npos;
@@ -374,7 +386,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                     auto bubble = trim_whitespace(pending.substr(0, pos));
                     pending.erase(0, pos + (explicit_split ? 9 : 0));
                     if (!bubble.empty()) {
-                        if (specs.empty()) {
+                        if (options.empty()) {
                             publish(std::move(bubble));
                             ++emitted;
                         } else {
@@ -385,7 +397,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
             };
             const auto start = Clock::now();
             ++trace.rounds;
-            auto result = ai->stream_completion(conversation, specs, delta, &error, expired);
+            auto result = ai->stream_completion(conversation, options, delta, &error, expired);
             if (!result && ai != &primary && !emitted && !expired()) {
                 // 仅在没有发出气泡时切回主模型，避免重复投递。
                 pending.clear();
@@ -393,21 +405,38 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                 ai = &primary;
                 trace.route += "->main";
                 ++trace.rounds;
-                result = ai->stream_completion(conversation, specs, delta, &error, expired);
+                result = ai->stream_completion(conversation, options, delta, &error, expired);
             }
             trace.model += ms(Clock::now() - start);
             if (expired()) return std::nullopt;
-            if (!result && !emitted && !specs.empty() &&
+            if (!result && !emitted && !options.empty() &&
                 (error.find("HTTP 400") == 0 || error.find("HTTP 422") == 0 ||
                  error == "AI 流意外中断")) {
                 // 部分兼容服务只支持非流式工具请求。
                 const auto then = Clock::now();
                 ++trace.rounds;
-                auto response = ai->chat_with_tools(conversation, specs, &error);
+                result = ai->chat_with_tools(conversation, options, &error);
                 trace.model += ms(Clock::now() - then);
-                return response;
+                staged.clear();
+                pending = result ? result->content : std::string{};
             }
-            if (result && result->tool_calls.empty()) {
+            if (result && !result->tool_calls.empty()) {
+                if (allow_voice && !emitted) {
+                    if (const auto spoken = voice_reply_text(*result, msg.text)) {
+                        voice = true;
+                        return ChatMessage{Role::kAssistant, *spoken};
+                    }
+                }
+                // 其他工具操作先执行。混合或无效的语音选择不触发合成。
+                auto& calls = result->tool_calls;
+                const auto end = std::remove_if(calls.begin(), calls.end(),
+                    [](const auto& call) { return call.name == kVoiceReply; });
+                if (end != calls.end()) {
+                    calls.erase(end, calls.end());
+                    if (calls.empty()) return std::nullopt;
+                }
+            }
+            if (!force_voice && result && result->tool_calls.empty()) {
                 for (auto& bubble : staged) {
                     publish(std::move(bubble));
                     ++emitted;
@@ -428,6 +457,10 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
         context.expired = expired;
         reply = run_agent_loop(tools, messages, complete, config.agent_max_tool_rounds,
                                context, fallback);
+        // 已经落库后，就算第二轮模型超时，也按真实操作结果反馈，不引导用户重复创建。
+        if (context.reminders && !emitted && !expired() &&
+            (!reply || reply->empty() || is_noreply(*reply)) && !context.reminders->fallback().empty())
+            reply = context.reminders->fallback();
         if (reply && !is_noreply(*reply) && !expired()) {
             if (voice) {
                 auto text = strip_markdown_light(strip_noreply_markers(*reply));
@@ -444,11 +477,15 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                         client.send_group_msg(msg.key.peer_id, parts, config.send_timeout_ms) :
                         client.send_private_msg(msg.key.peer_id, parts, config.send_timeout_ms);
                     trace.send += ms(Clock::now() - sent_at);
-                    if (ok) delivered = text;
+                    if (ok) {
+                        delivered = text;
+                        trace.outcome = "voice";
+                    }
                     else failed = true;
                 }
             }
             if (!voice || (delivered.empty() && !failed)) {
+                if (voice) trace.outcome = "tts_fallback";
                 for (auto& text : split_chat_bubbles(*reply, limit - emitted, config.bubble_soft_chars)) {
                     publish(std::move(text));
                 }
@@ -464,10 +501,12 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
         std::cerr << "[ai] " << error << '\n';
         const auto confirmed = delivered;
         if (!failed) {
-            send(confirmed.empty() ? "这次请求失败了，请稍后重试。" : "回复中断了，请重试。");
+            send(confirmed.empty() ? "刚才没连上，等会儿再试试吧。" : "刚才断了一下，后面那段没发出来。");
         }
         return confirmed;
     }
+    if (failed) trace.outcome = "send_error";
+    else if (trace.outcome == "-") trace.outcome = delivered.empty() ? "silent" : "text";
     trace.status = failed ? "send_error" : delivered.empty() ? "silent" : "ok";
     return delivered;
 }

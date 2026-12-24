@@ -110,6 +110,21 @@ std::optional<AppConfig> load_config(const std::string& path) {
             cfg.query_planner.cache_ttl_seconds =
                 qp.value(config_keys::kCacheTtlSeconds, 300);
         }
+        // 本地覆盖只允许开关和性能项，不能更改目标地址或密钥。
+        auto configure_router = [&](const auto& value) {
+            using namespace config_keys;
+            auto& r = cfg.intent_router;
+            r.enabled = value.value(kEnabled, r.enabled);
+            r.timeout_ms = value.value(kTimeoutMs, r.timeout_ms);
+            r.cold_timeout_ms = value.value(kColdTimeoutMs, r.cold_timeout_ms);
+            r.history_turns = value.value(kHistoryTurns, r.history_turns);
+            r.disable_thinking = value.value(kDisableThinking, r.disable_thinking);
+        };
+        if (j.contains(config_keys::kIntentRouter)) configure_router(j.at(config_keys::kIntentRouter));
+        const auto local_path = path.substr(0, path.find_last_of("/\\") + 1) + "intent.local.json";
+        if (const auto local = read_file_text(local_path)) {
+            configure_router(nlohmann::json::parse(*local));
+        }
         const auto rr_it = j.find(config_keys::kRerank);
         if (rr_it != j.end() && rr_it->is_object()) {
             const auto& rr = *rr_it;
@@ -229,6 +244,7 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.persona_path =
             j.value(config_keys::kPersonaPath, std::string{"config/persona.md"});
         cfg.data_dir = j.value(config_keys::kDataDir, std::string{"data"});
+        cfg.features.media.python_bin = cfg.extract.python_bin;
         if (j.contains(config_keys::kFeatures)) {
             using namespace config_keys;
             const auto& node = j.at(kFeatures);
@@ -258,6 +274,7 @@ std::optional<AppConfig> load_config(const std::string& path) {
             const auto media = node.value(kMedia, nlohmann::json::object());
             f.media.api_base = media.value(kApiBase, std::string{});
             f.media.api_key_env = media.value(kApiKeyEnv, std::string{});
+            f.media.speech_provider = media.value(kSpeechProvider, f.media.speech_provider);
             f.media.asr_model = media.value(kAsrModel, std::string{});
             f.media.tts_model = media.value(kTtsModel, std::string{});
             f.media.image_model = media.value(kImageModel, std::string{});
@@ -292,6 +309,18 @@ std::string validate_config(const AppConfig& cfg) {
         if (!route->model.empty() && (!safe_url(route->api_base) || route->api_key_env.empty() ||
             route->timeout_ms < 1000 || route->timeout_ms > 120000)) return "请检查分流模型配置";
     }
+    const auto& router = cfg.intent_router;
+    if (router.timeout_ms < 1000 || router.timeout_ms > 10000 ||
+        router.history_turns < 0 || router.history_turns > 5)
+        return "intent_router 超时应为 1000~10000 毫秒，历史轮数应为 0~5";
+    if (router.cold_timeout_ms != 0 && (router.cold_timeout_ms < router.timeout_ms ||
+        router.cold_timeout_ms > 10000)) return "冷启动超时应为 0 或普通超时到 10000 毫秒之间";
+    if (router.enabled && (!cfg.query_planner.enabled || !safe_url(cfg.query_planner.api_base) ||
+        cfg.query_planner.model.empty() || cfg.query_planner.api_key_env.empty()))
+        return "开启 intent_router 需配置独立可用的 query_planner";
+    const auto& speech = f.media.speech_provider;
+    if (speech != "auto" && speech != "volcengine" && speech != "openai" && speech != "off")
+        return "请检查 media.speech_provider";
     if (!f.media.image_model.empty() || !f.media.tts_model.empty() || !f.media.asr_model.empty()) {
         if (!safe_url(f.media.api_base) || f.media.timeout_ms < 1000 || f.media.timeout_ms > 90000 ||
             f.media.asr_model.find_first_of("\r\n") != std::string::npos)

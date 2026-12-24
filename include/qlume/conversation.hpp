@@ -38,10 +38,12 @@ ModelInput prepare_input(const AppConfig& config, GroupStore& store, OnebotClien
                          StickerLibrary& stickers, std::atomic<int>& media_seq,
                          const std::vector<ChatMessage>& history);
 
+enum class VoiceOutput { kText, kModelChoice, kSpeak };
+
 std::string answer(const AppConfig& config, OnebotClient& client, AiClient& primary,
                    AiClient* routed, const ToolRegistry& tools, ToolContext context,
                    const MergedMessage& msg, const std::vector<ChatMessage>& messages,
                    StickerLibrary& stickers, const std::vector<std::string>& image_roots,
-                   TurnTrace& trace, bool voice);
+                   TurnTrace& trace, VoiceOutput output);
 
 }  // namespace qlume

@@ -152,6 +152,69 @@ int main() {
         engine.stop();
     }
 
+    // 群里 @ 和录音可以分开发。超过普通补充时间后仍可接续，只接同群同人。
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<qlume::MergedMessage> answers;
+        qlume::BotEngine engine(25, 50, 1, 20, 40);
+        engine.set_merge_callback([&](const auto& m) {
+            std::lock_guard<std::mutex> lock(mu);
+            answers.push_back(m);
+            cv.notify_one();
+        });
+        IncomingMessage at;
+        at.type = MessageType::kGroup;
+        at.peer_id = 100;
+        at.sender_id = 21;
+        at.self_id = 99;
+        at.message_id = 1;
+        at.mentioned = true;
+        at.text = " 　\xc2\xa0\t";
+        qlume::MessageSegment mention;
+        mention.type = qlume::SegmentType::kAt;
+        mention.target_id = 99;
+        at.segments = {mention};
+        engine.on_message(at);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        IncomingMessage record = at;
+        record.message_id = 2;
+        record.text.clear();
+        record.mentioned = false;
+        qlume::MessageSegment audio;
+        audio.type = qlume::SegmentType::kRecord;
+        audio.file = "voice.silk";
+        record.segments = {audio};
+        record.sender_id = 22;
+        engine.on_message(record);
+        record.sender_id = 21;
+        record.peer_id = 101;
+        engine.on_message(record);
+        record.peer_id = 100;
+        engine.on_message(record);
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return !answers.empty(); }));
+            assert(answers.size() == 1 && answers[0].text.empty());
+            assert(answers[0].sender_id == 21 && answers[0].key.peer_id == 100);
+            assert(answers[0].media.size() == 1 && answers[0].media.front().file == "voice.silk");
+        }
+        at.message_id = 3;
+        engine.on_message(at);
+        engine.recall({true, 100, 3, 21});
+        engine.on_message(record);
+        at.message_id = 4;
+        engine.on_message(at);
+        auto elsewhere = at;
+        elsewhere.mentioned = false;
+        elsewhere.segments[0].target_id = 66;
+        engine.on_message(elsewhere);
+        engine.on_message(record);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        engine.stop();
+        assert(answers.size() == 1);
+    }
+
     // ---- 自适应等待：一直没补充时按上限超时处理 ----
     {
         std::mutex mu;
@@ -485,8 +548,19 @@ int main() {
         assert(!bot.is_followup(msg));
         bot.mark_answered(qlume::BotEngine::session_key(msg));
         assert(bot.is_followup(msg));
+        bot.mark_answered(qlume::BotEngine::session_key(msg), true);
+        msg.text = "明早八点半";
         msg.sender_id = 3;
         assert(!bot.is_followup(msg));
+        msg.sender_id = 2;
+        assert(bot.is_followup(msg));
+        assert(!bot.is_followup(msg));
+        bot.mark_answered(qlume::BotEngine::session_key(msg));
+        bool candidate = false;
+        msg.text = "后者的预算再说说吧";
+        assert(bot.is_followup(msg, &candidate) && candidate);
+        assert(!bot.is_followup(msg, &candidate) && !candidate);
+        msg.sender_id = 3;
         msg.mentioned = true;
         std::atomic<int> count{0};
         bot.set_merge_callback([&](const auto&) { ++count; });

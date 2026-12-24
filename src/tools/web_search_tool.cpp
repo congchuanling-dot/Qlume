@@ -1,4 +1,5 @@
 #include "qlume/tools/web_search_tool.hpp"
+#include "qlume/core/intent_policy.hpp"
 
 #include "qlume/tools/search_sources.hpp"
 #include "qlume/tools/search_planner.hpp"
@@ -889,37 +890,36 @@ std::vector<SearchResult> run_fusion_planned(const WebSearchConfig& cfg,
         }
     }
     if (use_builtin) {
-        if (has_non_ascii(primary)) {
-            launch("so", [req_cfg, primary, per_source]() {
-                return search_so(req_cfg, primary, per_source);
+        // 中英补充查询分别走适合的来源，不因主查询是英文就丢掉所有中文变体。
+        std::vector<std::string> native;
+        std::string english;
+        for (const auto& q : queries) {
+            if (q.empty()) continue;
+            if (!has_non_ascii(q)) {
+                if (english.empty()) english = q;
+            } else if (native.size() < 2 &&
+                       std::find(native.begin(), native.end(), q) == native.end()) {
+                native.push_back(q);
+            }
+        }
+        for (const auto& q : native) {
+            launch("so", [req_cfg, q, per_source]() { return search_so(req_cfg, q, per_source); });
+        }
+        if (!english.empty()) {
+            launch("bing", [req_cfg, english, per_source]() {
+                return search_bing(req_cfg, english, per_source);
             });
-            if (queries.size() > 1u && !trim_whitespace(queries[1]).empty() &&
-                queries[1] != primary) {
-                const std::string second = queries[1];
-                launch("so", [req_cfg, second, per_source]() {
-                    return search_so(req_cfg, second, per_source);
-                });
-            }
-            if (input.wants_news && !news_query.empty()) {
-                const std::string news_q = news_query;
-                launch("so_news", [req_cfg, news_q, per_source]() {
-                    return search_so_news(req_cfg, news_q, per_source);
-                });
-            }
-            if (cfg.enable_bilibili) {
-                launch("bilibili", [req_cfg, primary, per_source]() {
-                    return search_bilibili(req_cfg, primary, per_source);
-                });
-            }
-        } else {
-            launch("bing", [req_cfg, primary, per_source]() {
-                return search_bing(req_cfg, primary, per_source);
+        }
+        if (!native.empty() && input.wants_news && !news_query.empty()) {
+            launch("so_news", [req_cfg, news_query, per_source]() {
+                return search_so_news(req_cfg, news_query, per_source);
             });
-            if (cfg.enable_bilibili && input.intent == SearchIntent::kEvaluation) {
-                launch("bilibili", [req_cfg, primary, per_source]() {
-                    return search_bilibili(req_cfg, primary, per_source);
-                });
-            }
+        }
+        if (cfg.enable_bilibili && (!native.empty() || input.intent == SearchIntent::kEvaluation)) {
+            const auto subject = native.empty() ? primary : native.front();
+            launch("bilibili", [req_cfg, subject, per_source]() {
+                return search_bilibili(req_cfg, subject, per_source);
+            });
         }
     }
     if (cfg.enable_hot_lists &&
@@ -1546,21 +1546,44 @@ void WebSearchClient::configure_planning(const AppConfig& cfg) {
     };
     planner_ = std::make_shared<SearchPlanner>(cfg.query_planner, key(cfg.query_planner.api_key_env));
     reranker_ = std::make_shared<SemanticReranker>(cfg.rerank, key(cfg.rerank.api_key_env));
+    max_queries_ = std::clamp(cfg.query_planner.max_queries, 1, 3);
     evidence_limit_ = cfg.evidence.max_chars;
     rerank_candidates_ = cfg.rerank.max_candidates;
 }
 
 std::optional<std::vector<SearchResult>> WebSearchClient::search_configured(
-    const std::string& query, int count, bool deep) const {
+    const std::string& query, int count, bool deep, const ToolContext* ctx) const {
     const int limit = clamp_count(config_, count);
-    if (!planner_ || !planner_->available()) return search(query, limit, deep);
-    // 已由主模型或命令行明确发起搜索。规划器只接收检索词。
-    const auto plan = planner_->plan(query);
-    if (!plan || !plan->need_search) return search(query, limit, deep);
+    std::optional<SearchPlan> plan;
+    const bool routed = ctx && ctx->intent_planned;
+    if (routed) {
+        // 已有前置判断，复用检索管线及可选重排，不再调用查询模型。
+        plan.emplace();
+        plan->intent = ctx->search_topic;
+        plan->deep = deep;
+        plan->subject = query;
+        plan->queries.push_back({query, "main", ""});
+        for (const auto& alt : ctx->search_variants) {
+            if (static_cast<int>(plan->queries.size()) >= max_queries_) break;
+            plan->queries.push_back({alt, "global", ""});
+        }
+    } else {
+        if (!planner_ || !planner_->available()) return search(query, limit, deep);
+        plan = planner_->plan(query);
+        if (!plan) return search(query, limit, deep);
+        // 命令行 --search 是显式搜索。旧版聊天工具遵守规划器的否决。
+        if (!plan->need_search) {
+            if (ctx) return std::vector<SearchResult>{};
+            return search(query, limit, deep);
+        }
+    }
     const bool rerank = reranker_ && reranker_->available();
     auto results = search_with_plan(make_planned_search_input(*plan, query),
                                     rerank ? (std::max)(limit, rerank_candidates_) : limit, deep || plan->deep);
-    if (!results || results->empty()) return search(query, limit, deep);
+    if (!results || results->empty()) {
+        if (routed) return results;
+        return search(query, limit, deep);
+    }
     if (rerank) *results = reranker_->rerank(query, *plan, *results);
     if (results->size() > static_cast<std::size_t>(limit)) results->resize(limit);
     return results;
@@ -1596,7 +1619,7 @@ void WebSearchClient::register_tools(ToolRegistry& registry, const AppConfig* op
     auto self = std::make_shared<WebSearchClient>(*this);
     if (options) self->configure_planning(*options);
     registry.register_tool(spec, [cfg, self](const nlohmann::json& args,
-                                             const ToolContext&) -> std::string {
+                                             const ToolContext& ctx) -> std::string {
         const std::string query = json_field_str(args, search_keys::kQuery);
         if (query.empty()) return "web_search 缺少 query 参数";
         int count = cfg.max_results;
@@ -1608,12 +1631,15 @@ void WebSearchClient::register_tools(ToolRegistry& registry, const AppConfig* op
         const auto dit = args.find(search_keys::kDeep);
         if (dit != args.end() && dit->is_boolean()) deep = dit->get<bool>();
         // 评价/分析类问题默认抓正文，提升回答的全面性
-        if (!deep && cfg.deep_fetch_pages > 0) {
+        if (!ctx.intent_planned && !deep && cfg.deep_fetch_pages > 0) {
             const QueryPlan plan = build_query_plan(query);
             if (plan.deep_recommended) deep = true;
         }
-        const auto results = self->search_configured(query, count, deep);
-        if (!results) return "联网搜索失败，请稍后再试或直接根据已有知识回答。";
+        if (ctx.intent_planned && !public_search_query(query))
+            return "查询含潜在隐私信息，未发送。请改用公开关键词。";
+        const auto results = self->search_configured(query, count, deep, &ctx);
+        if (!results || results->empty())
+            return "没有可用的联网证据。说明未能核实，不能编造事实、数字或出处。";
         auto evidence = build_evidence_pack(*results, self->evidence_limit_);
         return evidence.empty() ? format_results(query, *results) : evidence;
     });

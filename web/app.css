@@ -90,17 +90,30 @@ dialog::backdrop { background: #102e2760 }
     #recent :is(td,th):is(:nth-child(2),:nth-child(4),:nth-child(5)) { display: none }
     #recent :is(td,th) { padding: 10px 3px; font-size: 12px }
     #recent .badge { padding: 3px 6px }
-    #traces table, #work table, tbody { width: 100% }
-    :is(#traces,#work) thead { display: none }
-    :is(#traces,#work) tr {
+    #traces table, #work table, #intents table, tbody { width: 100% }
+    :is(#traces,#work,#intents) thead { display: none }
+    :is(#traces,#work,#intents) tr {
         display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px;
         border-top: 1px solid var(--line); padding: 16px 0
     }
-    :is(#traces,#work) td {
+    :is(#traces,#work,#intents) td {
         padding: 0; border: 0; white-space: normal; min-width: 0;
         display: flex; align-items: center; justify-content: space-between;
         gap: 8px; overflow-wrap: anywhere
     }
-    :is(#traces,#work) td:before { content: attr(data-label); color: var(--muted); font-size: 12px; flex-shrink: 0 }
+    :is(#traces,#work,#intents) td:before { content: attr(data-label); color: var(--muted); font-size: 12px; flex-shrink: 0 }
     #work td, #traces td:last-child { grid-column: 1 / -1 }
+}
+
+#intents select { max-width: 46% }
+#decisions { margin-top: 14px }
+#decisions small { display: block; color: var(--muted); margin-top: 4px }
+#decisions button { font-size: 12px; padding: 5px 9px }
+#decisions button[aria-pressed=true] { background: #fff2de; color: #8e4a0c; border-color: #ebc78f }
+@media(max-width: 620px) {
+    nav { overflow-x: auto }
+    nav a { flex: none; font-size: 12px }
+    #intents td { align-items: flex-start }
+    #decisions td:last-child { grid-column: 1 / -1 }
+    #decisions td > div { text-align: right }
 }

@@ -13,15 +13,22 @@
 
 namespace qlume {
 
+class ReminderTurn;
+
 // 当前工具调用所处的会话上下文（供按群/按用户限域的工具使用）
 struct ToolContext {
     std::int64_t group_id = 0;   // 群聊时为群号；私聊为 0
     std::int64_t user_id = 0;    // 当前提问者 QQ
     SenderRole role = SenderRole::kOwner;   // 默认 owner 兼容单测/未指定身份
     bool web_search_prefetched = false;     // 本轮已预检索，禁用重复 web_search
+    bool intent_planned = false;  // 搜索词已由统一意图入口决定，跳过二次模型规划
+    std::string search_topic = "general";
+    std::vector<std::string> search_variants;
     int parallel_tools = 3;
     std::vector<ToolCall> initial_reads;
     std::vector<std::string> disabled;
+    // 只在当前会话的同步工具循环内有效，禁止在异步工具中访问。
+    ReminderTurn* reminders = nullptr;
     std::function<bool()> expired;
     std::function<void(const std::string&, std::int64_t)> observe;
 };

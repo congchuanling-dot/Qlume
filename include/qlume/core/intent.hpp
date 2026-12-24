@@ -10,6 +10,13 @@ enum class Intervention { kNone, kStop, kReplace };
 Intervention intervention(const std::string& text);
 bool natural_followup(const std::string& text);
 
+enum class ChatIntent { kChat, kDigest, kPlan, kDraw, kMcp, kReminder };
+struct ChatRequest {
+    ChatIntent intent = ChatIntent::kChat;
+    std::string argument;
+};
+ChatRequest understand_request(const std::string& text, bool group);
+
 enum class Route { kMain, kFast, kVision };
 struct TurnPlan {
     Route route = Route::kMain;

@@ -87,7 +87,7 @@ public:
     std::optional<ForwardContent> fetch_forward_content(const std::string& forward_id,
                                                         int depth = 0) const;
 
-    // 下载视频/文件/语音等媒体附件（优先用消息自带 url，否则通过 get_file 解析）
+    // 下载媒体附件。语音优先取 get_record 的转码结果，其他附件优先用自带 URL。
     std::optional<DownloadedMedia> download_media(const MediaRef& ref,
                                                   std::size_t max_bytes = 20 * 1024 * 1024) const;
 

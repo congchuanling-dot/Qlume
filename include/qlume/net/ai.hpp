@@ -45,6 +45,7 @@ struct ToolSpec {
     bool allow_guest = false;
     bool parallel_read = false;  // 仅无副作用、可重入的工具可并行和复用结果
     bool owner_only = false;
+    bool exclusive = false;      // 单独执行，不能与外部工具在同一轮对话中互相传递数据
 };
 
 struct ChatMessage {

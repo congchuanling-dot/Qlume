@@ -36,10 +36,10 @@ std::string normalize(const std::string& text) {
 Intervention intervention(const std::string& text) {
     const auto s = normalize(text);
     for (const auto word : {"停", "停止", "别回了", "不用回了", "先停一下", "别说了",
-                            "取消回答", "停止生成", "/stop", "/停止"}) {
+                            "取消回答", "停止生成", "停一下", "不用回答了"}) {
         if (s == word) return Intervention::kStop;
     }
-    if (begins(s, {"重来，", "算了，改成", "不对，我是说", "打断一下，", "/重来 "}))
+    if (begins(s, {"重来，", "算了，改成", "不对，我是说", "打断一下，", "重来一下，"}))
         return Intervention::kReplace;
     return Intervention::kNone;
 }
@@ -59,10 +59,66 @@ bool natural_followup(const std::string& text) {
            (ends_with(s, "呢") || ends_with(s, "吗") || ends_with(s, "怎么办"));
 }
 
+ChatRequest understand_request(const std::string& text, bool group) {
+    const auto t = trim_whitespace(text);
+    if (t.empty() || t.front() == '/') return {};
+    auto s = normalize(t);
+    for (std::string_view prefix : {"麻烦你", "请你", "麻烦", "请", "能不能", "可以"}) {
+        if (s.rfind(prefix, 0) == 0) {
+            s = trim_whitespace(s.substr(prefix.size()));
+            break;
+        }
+    }
+    for (std::string_view verb : {"帮我", "帮忙", "给我"}) {
+        if (s.rfind(verb, 0) == 0) {
+            s = trim_whitespace(s.substr(verb.size()));
+            break;
+        }
+    }
+    if (begins(s, {"不要", "别", "不用", "不想", "不需要"})) return {};
+    if (group && s.size() <= 240) {
+        const bool explicit_summary = begins(s, {"总结", "概括", "回顾", "整理", "汇总", "归纳", "梳理"}) &&
+            contains(s, {"群聊", "聊天记录", "群消息", "群里", "群内", "群的消息", "聊天消息", "刚才聊", "刚刚聊",
+                         "大家聊", "条消息", "条发言", "条聊天"});
+        if (explicit_summary || begins(s, {"群聊总结", "群里刚才聊", "刚才群里聊", "群里都聊",
+                                            "群里最近聊", "群里在聊", "群里刚刚聊", "大家刚才聊",
+                                            "今天群里聊", "群里今天聊", "群里都在聊"})) {
+            std::string count;
+            const auto pos = s.find("条");
+            if (pos != std::string::npos) {
+                auto end = pos;
+                while (end && s[end - 1] == ' ') --end;
+                auto start = end;
+                while (start && s[start - 1] >= '0' && s[start - 1] <= '9') --start;
+                count = s.substr(start, end - start);
+            }
+            return {ChatIntent::kDigest, count};
+        }
+    }
+    // 只有用户主动要求才走额外的服务。保留原始大小写和标点。
+    auto argument = [&](std::string_view marker) {
+        const auto pos = to_lower(t).find(marker);
+        if (pos == std::string::npos) return std::string{};
+        auto arg = trim_whitespace(t.substr(pos + marker.size()));
+        for (std::string_view delim : {"，", "：", ",", ":"}) {
+            if (arg.rfind(delim, 0) == 0) return trim_whitespace(arg.substr(delim.size()));
+        }
+        return arg;
+    };
+    for (std::string_view phrase : {"画一张", "画一幅", "生成一张图片", "画张"}) {
+        if (s.rfind(phrase, 0) == 0) return {ChatIntent::kDraw, argument(phrase)};
+    }
+    if (begins(s, {"用mcp ", "用 mcp ", "调用mcp ", "调用 mcp "}))
+        return {ChatIntent::kMcp, argument("mcp")};
+    if (begins(s, {"规划一下", "做个计划", "制定计划", "制定一个计划", "分步规划"}))
+        return {ChatIntent::kPlan, t};
+    return {};
+}
+
 TurnPlan plan_turn(const std::string& text, bool images, bool group, bool has_history) {
     TurnPlan p;
     const auto s = normalize(text);
-    p.guidance = group ? "在群里只回应当前提问者，避免替别人发言。先给重点，默认简短。"
+    p.guidance = group ? "群回复会自动提及提问者，不要手写 @昵称 或账号，避免替别人发言。先给重点，默认简短。"
                        : "像熟人聊天一样直接回应，沿用用户的称呼和语气，不必每次寒暄或反问。";
     const bool followup = natural_followup(text);
     if (followup) {

@@ -49,6 +49,7 @@ struct FollowupMessage {
 
 // 一次触发（@ 机器人 / 回复机器人 / 私聊）及其后续补充消息
 struct TriggerInfo {
+    bool intent_candidate = false;
     std::vector<std::int64_t> message_ids;
     std::vector<std::int64_t> quote_ids;
     std::int64_t sender_id = 0;
@@ -114,8 +115,8 @@ public:
 
     // 收到一条消息后的入口：触发判定 + 写入/续接防抖缓冲
     void recall(const RecallNotice& notice);
-    bool is_followup(const IncomingMessage& msg);
-    void mark_answered(const SessionKey& key);
+    bool is_followup(const IncomingMessage& msg, bool* candidate = nullptr);
+    void mark_answered(const SessionKey& key, bool awaiting_details = false);
     void on_message(const IncomingMessage& msg);
 
     // 收到输入状态通知：对匹配私聊会话的待处理条目延长/收紧等待
@@ -136,6 +137,7 @@ private:
         TriggerInfo info;
         std::chrono::steady_clock::time_point started_at;
         std::chrono::steady_clock::time_point last_at;
+        bool mention_only = false;    // 群里单独 @，等待同一人录完语音
         bool awaiting_more = false;   // 最近一次判断为“没说完”，等待补充
         bool ready_now = false;       // 补充后刚刚说完整，立即到期
         bool has_deadline_override = false;   // 输入态信号调整后的截止时间
@@ -174,7 +176,11 @@ private:
         std::shared_ptr<std::atomic<bool>> cancelled;
     };
     std::unordered_map<SessionKey, Active, SessionKeyHash> active_;
-    std::unordered_map<SessionKey, std::chrono::steady_clock::time_point, SessionKeyHash> answered_;
+    struct FollowupWindow {
+        std::chrono::steady_clock::time_point until;
+        bool awaiting_details;
+    };
+    std::unordered_map<SessionKey, FollowupWindow, SessionKeyHash> answered_;
     std::thread scheduler_;
     std::vector<std::thread> workers_;
     std::atomic<bool> running_{false};
