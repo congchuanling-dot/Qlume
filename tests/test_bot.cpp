@@ -1,6 +1,7 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -559,16 +560,70 @@ int main() {
         bool candidate = false;
         msg.text = "后者的预算再说说吧";
         assert(bot.is_followup(msg, &candidate) && candidate);
-        assert(!bot.is_followup(msg, &candidate) && !candidate);
+        assert(!bot.is_followup(msg, &candidate) && !candidate);  // 重复事件
+        msg.message_id++;
+        assert(bot.is_followup(msg, &candidate) && candidate);
+        msg.message_id++;
+        assert(bot.is_followup(msg, &candidate) && candidate);
+        msg.message_id++;
+        assert(!bot.is_followup(msg, &candidate));
+        bot.mark_answered(qlume::BotEngine::session_key(msg), true);
+        assert(bot.is_followup(msg, &candidate) && candidate);
         msg.sender_id = 3;
         msg.mentioned = true;
         std::atomic<int> count{0};
         bot.set_merge_callback([&](const auto&) { ++count; });
         bot.on_message(msg);
-        bot.recall({true, 1, 42, 3});
+        bot.recall({true, 1, msg.message_id, 3});
         std::this_thread::sleep_for(std::chrono::milliseconds(180));
         bot.stop();
         assert(count == 0);
+    }
+    // 先发生写操作时，补充不能把旧请求再跑一次。普通文本仍可取消后合并。
+    for (bool written : {false, true}) {
+        using namespace std::chrono_literals;
+        std::promise<void> started, inspected, release;
+        std::promise<std::string> second;
+        auto wait = release.get_future();
+        qlume::BotEngine bot(10, 30, 2, 2000, 6000, 5500, 20000, 0);
+        bot.set_control_callback([&](const auto&, const auto&, bool, bool, const auto&) {
+            inspected.set_value();
+            return qlume::Intervention::kAppend;
+        });
+        bot.set_merge_callback([&](const qlume::MergedMessage& turn) {
+            if (turn.message_id == 1) {
+                if (written) assert(bot.begin_effect(turn));
+                started.set_value();
+                assert(wait.wait_for(3s) == std::future_status::ready);
+                for (int i = 0; i < 50 && !turn.expired(); ++i) std::this_thread::sleep_for(4ms);
+                assert(turn.expired() == !written);
+                if (!written) assert(!bot.begin_effect(turn));
+            } else {
+                second.set_value(turn.text);
+            }
+        });
+        IncomingMessage m;
+        m.type = MessageType::kGroup;
+        m.mentioned = true;
+        m.peer_id = m.sender_id = 123;
+        m.self_id = 999;
+        m.message_id = 1;
+        m.text = "原始请求";
+        bot.on_message(m);
+        assert(started.get_future().wait_for(2s) == std::future_status::ready);
+        ++m.message_id;
+        m.text = "补充条件";
+        m.mentioned = false;
+        bool candidate = false;
+        assert(!bot.is_followup(m, &candidate) && !candidate);
+        m.mentioned = true;
+        bot.on_message(m);
+        assert(inspected.get_future().wait_for(2s) == std::future_status::ready);
+        release.set_value();
+        auto next = second.get_future();
+        assert(next.wait_for(2s) == std::future_status::ready);
+        assert(next.get() == (written ? "补充条件" : "原始请求\n补充条件"));
+        bot.stop();
     }
     return 0;
 }

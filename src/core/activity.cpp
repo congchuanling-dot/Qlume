@@ -76,6 +76,10 @@ ActivityStore::ActivityStore(const std::string& path) {
             turn_id INTEGER PRIMARY KEY, elapsed INTEGER, status TEXT, intent TEXT, search TEXT,
             reply TEXT, outcome TEXT, emotion TEXT, length TEXT, confidence INTEGER, followup INTEGER,
             flagged INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS routing_detail(
+            turn_id INTEGER PRIMARY KEY, proposed_intent TEXT, proposed_search TEXT,
+            proposed_reply TEXT, reason TEXT, target TEXT, candidate INTEGER, combined INTEGER,
+            first_delivery INTEGER);
         CREATE TABLE IF NOT EXISTS runtime_health(
             id INTEGER PRIMARY KEY, updated INTEGER, online INTEGER);
         CREATE TABLE IF NOT EXISTS paused_features(name TEXT PRIMARY KEY);
@@ -107,9 +111,14 @@ void ActivityStore::record(const TurnTrace& t) {
             .bind(id).bind(t.intent_ms).bind(t.intent_status).bind(t.intent).bind(t.search)
             .bind(t.reply).bind(t.outcome).bind(t.emotion).bind(t.length)
             .bind(t.confidence).bind(t.followup ? 1 : 0).run();
+        Statement(db, "INSERT OR REPLACE INTO routing_detail VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(id).bind(t.requested_intent).bind(t.requested_search).bind(t.requested_reply)
+            .bind(t.reason).bind(t.target).bind(t.candidate ? 1 : 0)
+            .bind(t.combined ? 1 : 0).bind(t.first_delivery).run();
     }
     Statement(db, "DELETE FROM turn_traces WHERE id<=?").bind(id - 2000).run();
     Statement(db, "DELETE FROM intent_traces WHERE turn_id<=?").bind(id - 2000).run();
+    Statement(db, "DELETE FROM routing_detail WHERE turn_id<=?").bind(id - 2000).run();
 }
 
 void ActivityStore::heartbeat(std::int64_t now, bool online) {

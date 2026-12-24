@@ -93,6 +93,8 @@ std::string ToolRegistry::execute(const std::string& name,
     if (!args.is_object()) return "工具参数必须是 JSON 对象";
 
     try {
+        if ((entry->spec.exclusive || name == "mcp_call") &&
+            ctx.begin_effect && !ctx.begin_effect()) return "本轮已取消，没有执行操作。";
         return entry->handler(args, ctx);
     } catch (const std::exception& e) {
         return std::string("工具执行失败: ") + e.what();

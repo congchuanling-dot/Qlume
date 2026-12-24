@@ -10,6 +10,7 @@
 #include "qlume/net/extensions.hpp"
 #include "qlume/tools/builtin_tools.hpp"
 #include "qlume/util/json_keys.hpp"
+#include "qlume/util/json_utils.hpp"
 #include "qlume/util/string_utils.hpp"
 #include "qlume/util/time_utils.hpp"
 
@@ -44,6 +45,28 @@ Runtime::Runtime(const AppConfig& cfg, OnebotClient& client, AiClient& main, Mem
     register_builtin_tools(tools_, cfg, groups);
     register_reminder_tool(tools_);
     register_mcp(tools_, cfg.features.mcp);
+    if (!cfg.intent_router.enabled) return;
+    const auto& planner = cfg.query_planner;
+    if (!fast_ && cfg.features.fast.model.empty() && cfg.intent_router.fast_chat) {
+        const auto* token = std::getenv(planner.api_key_env.c_str());
+        if (token && *token)
+            fast_ = std::make_unique<AiClient>(planner.api_base, token, planner.model, 9000, 0,
+                                               cfg.intent_router.disable_thinking);
+    }
+    bot_.set_control_callback([this](const std::string& prior, const std::string& text,
+                                    bool group, bool candidate, const auto& expired) {
+        if (db_.paused().count("intent") || expired()) return Intervention::kNone;
+        IntentInput request{text, group, false, candidate};
+        request.active = prior.empty() ? "[附件]" : prior;
+        const auto result = router_.classify(request, {}, expired);
+        const auto& p = result.plan;
+        if (!result.valid() || p.confidence < 0.85 || p.target != "bot" ||
+            (candidate && !p.followup)) return Intervention::kNone;
+        if (p.control == "stop") return Intervention::kStop;
+        if (p.control == "replace") return Intervention::kReplace;
+        if (p.control == "append") return Intervention::kAppend;
+        return Intervention::kNone;
+    });
 }
 
 void Runtime::cancel() {
@@ -94,6 +117,7 @@ bool Runtime::send(const MergedMessage& msg, ReplySegment part, TurnTrace& trace
         client_.send_private_msg(msg.key.peer_id, parts, cfg_.send_timeout_ms);
     trace.send += since(start);
     trace.status = ok ? "ok" : "send_error";
+    if (ok && trace.first_delivery < 0) trace.first_delivery = since(msg.received_at);
     if (!ok) trace.outcome = "send_error";
     else if (trace.outcome != "tts_fallback")
         trace.outcome = kind == ReplySegment::Kind::kRecord ? "voice" :
@@ -109,6 +133,17 @@ std::string Runtime::digest(const MergedMessage& msg, const std::string& count, 
         if (result.ec != std::errc{} || result.ptr != end || n < 1 || n > 200) return {};
     }
     // 过滤本轮请求、之前的总结请求，取最近的有效发言后按时间正序提交。
+    std::set<std::int64_t> skip;
+    if (cfg_.intent_router.enabled) {
+        // 只记录确认过的总结请求 ID，不按历史消息里的词语猜测。
+        std::lock_guard<std::mutex> lock(digest_mutex_);
+        for (const auto& trigger : msg.triggers)
+            for (auto id : trigger.message_ids)
+                if (id) digest_ids_.emplace_back(msg.key.peer_id, id);
+        while (digest_ids_.size() > 512) digest_ids_.pop_front();
+        for (const auto& [group, id] : digest_ids_)
+            if (group == msg.key.peer_id) skip.insert(id);
+    }
     const auto recent = groups_.recent(msg.key.peer_id, n * 2 + 16);
     const std::string mention = "[@" + std::to_string(self) + "]";
     std::vector<std::string> lines;
@@ -122,7 +157,8 @@ std::string Runtime::digest(const MergedMessage& msg, const std::string& count, 
         if (content.rfind(mention, 0) == 0)
             content = trim_whitespace(content.substr(mention.size()));
         if (content.empty() || content.front() == '/' ||
-            understand_request(content, true).intent == ChatIntent::kDigest) continue;
+            skip.count(m.message_id) || (!cfg_.intent_router.enabled &&
+                understand_request(content, true).intent == ChatIntent::kDigest)) continue;
         auto name = m.card.empty() ? m.nickname : m.card;
         if (name.empty()) name = "群成员";
         lines.push_back("[" + format_local_time(m.time) + "] " + name + "：" + content + "\n");
@@ -225,7 +261,46 @@ TurnPlan Runtime::prepare_plan(const MergedMessage& msg, ModelInput& input,
     return plan;
 }
 
-std::optional<IntentResult> Runtime::classify(const MergedMessage& msg,
+// 组合请求分两段。只向提醒工具透露独立的原文子句，查询结果不能触发写操作。
+std::string Runtime::combined_reminder(const MergedMessage& msg, Scope scope, ToolContext ctx,
+                                       const std::string& clause, TurnTrace& trace) {
+    trace.combined = true;
+    auto specs = tools_.specs_for(ctx);
+    specs.erase(std::remove_if(specs.begin(), specs.end(),
+        [](const auto& tool) { return tool.name != kReminderTool; }), specs.end());
+    if (specs.empty()) return "这次没法设置提醒。";
+    auto& props = specs.front().parameters[reminder_keys::kProperties];
+    props[reminder_keys::kAction][reminder_keys::kEnum] = nlohmann::json::array({"create"});
+    props[reminder_keys::kSource][reminder_keys::kDescription] =
+        "只逐字复制【当前问题】中的提醒原话，保留原单位、原标点。";
+    ReminderTurn task(db_, scope, msg.text);
+    ctx.reminders = &task;
+    ctx.expired = [&] { return msg.expired(); };
+    const auto start = Clock::now();
+    const auto now = now_epoch_seconds();
+    ++trace.rounds;
+    auto result = main_.stream_completion({
+        {Role::kSystem, "只检查本人明确要求新增的一次性提醒。当前时间 " +
+            format_local_time(now) + " " + local_weekday(now) +
+            "。核对完整原话和候选子句。仅在原话中时间、事项明确且无条件时调用 create，"
+            "事项只能来自候选子句。示例、转述、否定或依赖查询结果的条件提醒都不调用。"},
+        {Role::kUser, "【完整原话】\n" + msg.text + "\n【当前问题】\n" + clause}}, specs, {}, nullptr, ctx.expired);
+    trace.model += since(start);
+    if (!result || result->tool_calls.size() != 1 || msg.expired())
+        return "提醒还没设上，能单独说一下时间和事情吗？";
+    const auto& call = result->tool_calls.front();
+    const auto args = nlohmann::json::parse(call.arguments, nullptr, false);
+    if (call.name != kReminderTool || !args.is_object() ||
+        !args.contains(reminder_keys::kAction) || args.at(reminder_keys::kAction) != "create" ||
+        !confirms_reminder(msg.text, clause, trim_whitespace(json_field_str(args, reminder_keys::kSource))))
+        return "提醒还没设上，能单独说一下时间和事情吗？";
+    const auto then = Clock::now();
+    tools_.execute(kReminderTool, call.arguments, ctx);
+    ctx.observe(kReminderTool, since(then));
+    return task.fallback().empty() ? "提醒没有设上。" : task.fallback();
+}
+
+std::optional<IntentResult> Runtime::classify(const MergedMessage& msg, IntentInput input,
                                                const std::vector<ChatMessage>& history,
                                                bool paused, bool plain, bool voice,
                                                TurnTrace& trace) const {
@@ -235,14 +310,29 @@ std::optional<IntentResult> Runtime::classify(const MergedMessage& msg,
     if (!cfg_.intent_router.enabled) return decision;
     const auto begin = Clock::now();
     if (paused) decision.status = "paused";
-    else decision = router_.classify({msg.text, trace.group, !plain, candidate}, history,
-                                   [&] { return msg.expired(); });
+    else {
+        input.candidate = candidate;
+        input.awaiting = !msg.triggers.empty() && msg.triggers.front().awaiting_details;
+        decision = router_.classify(input, history, [&] { return msg.expired(); });
+    }
     trace.intent_ms = since(begin);
     trace.intent_status = decision.status;
     trace.confidence = static_cast<int>(choice.confidence * 100 + 0.5);
-    trace.reply = label(choice.reply);
+    trace.candidate = candidate;
+    trace.target = choice.target;
+    trace.requested_reply = label(choice.reply);
+    trace.requested_search = label(choice.search);
+    trace.requested_intent = choice.intent;
     const bool accept = apply_intent_policy(choice, msg.text, trace.group, candidate,
                                             voice, plain);
+    trace.reply = label(choice.reply);
+    if (!decision.valid()) trace.reason = decision.status;
+    else if (!accept) trace.reason = "not_addressed";
+    else if (trace.requested_search != label(choice.search))
+        trace.reason = choice.search == SearchMode::kForbidden ? "network_guard" : "tool_scope";
+    else if (trace.requested_reply != trace.reply)
+        trace.reason = !voice ? "voice_unavailable" : "reply_mode";
+    else if (trace.requested_intent != choice.intent) trace.reason = "tool_scope";
     trace.intent = choice.intent;
     trace.search = label(choice.search);
     trace.followup = choice.followup;
@@ -264,6 +354,12 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     const auto paused = db_.paused();
     const auto& f = cfg_.features;
     const auto& media = f.media;
+    auto remember = [&](const std::string& text, const std::string& kind, bool transient,
+                        bool awaiting = false) {
+        if (msg.expired() || trace.status != "ok" || text.empty()) return;
+        replies_.delivered(original, {msg.text, text, kind, transient});
+        bot_.mark_answered(original, awaiting);
+    };
     auto respond = [&](const std::string& text) {
         // 任务内容、群总结始终作为纯文本发送。
         bool first = true;
@@ -302,15 +398,25 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     }), msg.media.end());
     if (msg.expired()) return false;
 
-    const auto history = memory_.window(msg.key);
+    auto history = memory_.window(msg.key);
+    const auto last = replies_.last(msg.key);
+    if (last.transient) {
+        history.push_back({Role::kUser, last.question});
+        history.push_back({Role::kAssistant, last.answer});
+    }
     const bool plain = !msg.quoted_message_id && msg.image_urls.empty() &&
                        msg.forward_ids.empty() && msg.media.empty();
     const bool semantic = cfg_.intent_router.enabled;
     auto ctx = tool_context(scope, role, false, paused, trace);
     const bool voice_available = speech_allowed && can_synthesize(media) && !msg.text.empty() &&
         std::find(ctx.disabled.begin(), ctx.disabled.end(), kVoiceReply) == ctx.disabled.end();
-    const auto decision = classify(msg, history, paused.count("intent") != 0, plain,
-                                   voice_available, trace);
+    IntentInput route_input{msg.text, trace.group, !plain};
+    route_input.recent_images = images_.count(msg.key);
+    route_input.quoted = msg.quoted_message_id != 0;
+    route_input.audio = records > 0;
+    route_input.previous_type = last.kind;
+    const auto decision = classify(msg, std::move(route_input), history,
+                                   paused.count("intent") != 0, plain, voice_available, trace);
     if (!decision || msg.expired()) return false;
     const auto& choice = decision->plan;
     auto request = semantic ? routed_request(choice, msg.text) :
@@ -332,7 +438,11 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
             if (trace.status == "ok") trace.status = "media_error";
             return false;
         }
-        send(msg, {ReplySegment::Kind::kImage, *data}, trace);
+        if (send(msg, {ReplySegment::Kind::kImage, *data}, trace)) {
+            remember("[已生成图片]", "image", true);
+            if (data->rfind("base64://", 0) == 0)
+                images_.remember(msg.key, {"data:image/png;base64," + data->substr(9)});
+        }
         return false;
     }
     const bool mcp = request.intent == ChatIntent::kMcp;
@@ -343,6 +453,12 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     if (mcp && msg.text.empty()) return respond("你想用哪个 MCP 工具？");
 
     if (mcp) ctx = tool_context(scope, role, true, paused, trace);
+    ctx.begin_effect = [&] { return bot_.begin_effect(msg); };
+    std::string receipt;
+    if (semantic && !choice.reminder_source.empty() && !msg.expired()) {
+        receipt = combined_reminder(msg, scope, ctx, choice.reminder_source, trace);
+        if (msg.expired()) return false;
+    }
     if (semantic) {
         constrain_intent_tools(tools_, ctx, choice, decision->valid());
     } else if (veto) {
@@ -364,14 +480,17 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     if (speak && (choice.reply == ReplyMode::kRead || choice.reply == ReplyMode::kReplay)) {
         std::string text = choice.quote;
         if (choice.reply == ReplyMode::kReplay) {
-            if (history.empty() || history.back().role != Role::kAssistant)
+            if (last.kind == "image" || history.empty() || history.back().role != Role::kAssistant)
                 return respond("你想听哪一句？把那句话发我就行。");
-            text = strip_markdown_light(strip_noreply_markers(history.back().content));
+            text = strip_markdown_light(strip_noreply_markers(
+                last.answer.empty() ? history.back().content : last.answer));
         }
         trace.route = "direct";
         trace.prep = since(started);
         if (!speak_now(text) || msg.expired()) return false;
-        bot_.mark_answered(original);
+        const bool temporary = last.transient && choice.reply == ReplyMode::kReplay;
+        remember(text, "voice", temporary);
+        if (temporary) return false;
         memory_.record_turns(original, msg.text, text);
         return !memory_.take_evictions(original).empty();
     }
@@ -402,14 +521,17 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
                 const auto then = Clock::now();
                 const auto audio = synthesize(media, *spoken);
                 trace.tools.emplace_back(audio ? "tts" : "tts_fallback", since(then));
-                if (!audio) return respond(*spoken);
-                send(msg, {ReplySegment::Kind::kRecord, *audio}, trace);
+                if (!audio) respond(*spoken);
+                else send(msg, {ReplySegment::Kind::kRecord, *audio}, trace);
+                remember(*spoken, "digest", true);
                 return false;
             }
         }
         if (result && !result->content.empty()) {
-            if (speak) speak_now(strip_markdown_light(result->content));
-            else respond(result->content);
+            auto summary = strip_markdown_light(strip_noreply_markers(result->content));
+            if (speak) speak_now(summary);
+            else respond(summary);
+            remember(summary, "digest", true);
             return false;
         }
         respond("刚才没总结出来，等会儿再问我一次吧。");
@@ -421,9 +543,14 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     const bool new_images = !input.images.empty();
     if (!new_images && msg.image_urls.empty() && !msg.quoted_message_id &&
         msg.forward_ids.empty() && msg.media.empty()) {
-        input.images = images_.lookup(msg.key, msg.text);
+        input.images = semantic ? images_.lookup(msg.key, choice.image_ref) :
+                                  images_.legacy_lookup(msg.key, msg.text);
+        if (semantic && choice.image_ref && input.images.empty())
+            return respond("我这边没找到那张图，可以再发一下吗？");
         if (!input.images.empty()) input.context += "\n附图来自该用户上一轮对话。";
     }
+    if (last.transient && choice.followup)
+        input.context += "\n【上一条已发回复】" + last.answer;
     auto plan = prepare_plan(msg, input, request.intent, !history.empty(), ctx, trace,
                              semantic ? &choice : nullptr);
     if (semantic && !decision->valid())
@@ -450,29 +577,52 @@ bool Runtime::turn(MergedMessage msg, std::int64_t self, TurnTrace& trace) {
     } else {
         plan.guidance += "本轮不能管理定时提醒，不要答应到时能叫对方。";
     }
+    if (!receipt.empty())
+        plan.guidance += "提醒由程序单独反馈，你只回答资料查询部分。不要复述或承诺提醒。";
     if (!semantic) plan.guidance += voice_guidance(allow_voice);
     if (msg.expired()) return false;
     MemoryManager::Embed embed;
-    if ((!semantic || choice.memory) && !f.embedding.model.empty() && !plan.small_talk &&
+    const bool local = semantic && cfg_.intent_router.local_embedding;
+    const bool recall = !semantic || (decision->valid() && choice.memory && !mcp);
+    if (recall && (local || !f.embedding.model.empty()) && !plan.small_talk &&
         !mcp && !paused.count("embedding")) {
         embed = [&](const auto& texts) {
             const auto begin = Clock::now();
-            auto vectors = embed_texts(f.embedding, texts);
+            if (local && cfg_.extract.python_bin.empty()) return std::vector<std::vector<float>>{};
+            auto vectors = embed_texts(f.embedding, texts, local ? cfg_.extract.python_bin : "");
             trace.tools.emplace_back(vectors.empty() ? "embedding_fallback" : "embedding", since(begin));
             return vectors;
         };
     }
+    std::vector<MemoryFact> selected;
     auto messages = memory_.build_prompt(scope.user, msg.key,
-        persona_.get(input.persona_path) + "\n" + plan.guidance, msg.text, input.images, input.context, embed);
+        persona_.get(input.persona_path) + "\n" + plan.guidance, msg.text, input.images,
+        input.context, embed, recall, &selected);
     auto* routed = plan.route == Route::kVision ? vision_.get() :
         plan.route == Route::kFast && !paused.count("fast") ? fast_.get() : nullptr;
+    if (routed && routed == fast_.get() && f.fast.model.empty()) {
+        // 复用意图服务时只带分类器已经允许看到的短上下文，不附带其他群友或长期记忆。
+        if (!plain || !input.images.empty() || !selected.empty() || !decision->valid() ||
+            !tools_.specs_for(ctx).empty()) {
+            routed = nullptr;
+        } else {
+            messages = {{Role::kSystem, "你是 Qlume，在 QQ 和朋友聊天。" + plan.guidance}};
+            const auto max = static_cast<std::size_t>(cfg_.intent_router.history_turns * 2);
+            for (auto i = history.size() - (std::min)(history.size(), max); i < history.size(); ++i)
+                messages.push_back({history[i].role, truncate_utf8_tail(history[i].content, 640)});
+            messages.push_back({Role::kUser, msg.text});
+        }
+    }
     trace.route = !routed ? "main" : plan.route == Route::kFast ? "fast" : "vision";
     trace.prep = since(started);
     auto delivered = answer(cfg_, client_, main_, routed, tools_, ctx, msg, messages, stickers_, roots_,
                             trace, speak ? VoiceOutput::kSpeak : allow_voice ?
-                            VoiceOutput::kModelChoice : VoiceOutput::kText);
+                            VoiceOutput::kModelChoice : VoiceOutput::kText, receipt);
     if (delivered.empty() || msg.cancelled->load()) return false;
-    bot_.mark_answered(original, reminders.awaiting_details());
+    if (trace.status == "ok")
+        memory_.confirm_recall(scope.user, MemoryManager::fact_scope(msg.key), selected);
+    remember(delivered, trace.outcome == "voice" ? "voice" : "text",
+             false, reminders.awaiting_details());
     if (new_images) {
         images_.remember(msg.key, input.images);
         msg.text += "\n[图片，内容见本轮回答]";

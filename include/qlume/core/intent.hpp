@@ -6,7 +6,7 @@
 namespace qlume {
 
 // 只做本地判定。群聊自动接话还需要同人、同群和有效时间窗。
-enum class Intervention { kNone, kStop, kReplace };
+enum class Intervention { kNone, kStop, kReplace, kAppend };
 Intervention intervention(const std::string& text);
 bool natural_followup(const std::string& text);
 

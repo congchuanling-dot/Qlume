@@ -65,10 +65,11 @@ std::string format_status_error(long status, const std::string& body) {
 
 // 组装请求体 JSON（stream 为 true 时走 SSE 流式）
 std::string build_payload(const std::string& model, const std::vector<ChatMessage>& messages,
-                          bool stream, const std::vector<ToolSpec>& tools) {
+                          bool stream, const std::vector<ToolSpec>& tools, bool disable_thinking) {
     nlohmann::json body;
     body[ai_keys::kModel] = model;
     if (stream) body[ai_keys::kStream] = true;
+    if (disable_thinking) body[intent_keys::kThinking] = {{ai_keys::kType, "disabled"}};
     if (!tools.empty()) {
         nlohmann::json tool_arr = nlohmann::json::array();
         for (const auto& t : tools) {
@@ -438,11 +439,11 @@ std::string extract_api_error(const nlohmann::json& j) {
 }  // namespace
 
 AiClient::AiClient(std::string api_base, std::string api_key, std::string model,
-                   int timeout_ms, int max_retries)
+                   int timeout_ms, int max_retries, bool disable_thinking)
     : api_base_(std::move(api_base)), api_key_(std::move(api_key)),
       model_(std::move(model)),
       timeout_ms_((std::max)(kMinTimeoutMs, timeout_ms)),
-      max_retries_((std::max)(0, (std::min)(max_retries, 6))) {}
+      max_retries_((std::max)(0, (std::min)(max_retries, 6))), disable_thinking_(disable_thinking) {}
 
 void AiClient::cancel() {
     cancelled_ = true;
@@ -459,7 +460,7 @@ bool AiClient::cancelled() const {
 std::optional<std::string> AiClient::chat(const std::vector<ChatMessage>& messages,
                                           std::string* error) const {
     set_error(error, "");
-    const std::string payload = build_payload(model_, messages, false, {});
+    const std::string payload = build_payload(model_, messages, false, {}, disable_thinking_);
     const std::string url = api_base_ + "/chat/completions";
     const int attempts = 1 + max_retries_;
     std::string last_error;
@@ -505,7 +506,7 @@ std::optional<ChatMessage> AiClient::chat_with_tools(
     const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
     std::string* error) const {
     set_error(error, "");
-    const std::string payload = build_payload(model_, messages, false, tools);
+    const std::string payload = build_payload(model_, messages, false, tools, disable_thinking_);
     const std::string url = api_base_ + "/chat/completions";
     const int attempts = 1 + max_retries_;
     std::string last_error;
@@ -584,7 +585,7 @@ std::optional<ChatMessage> AiClient::stream_completion(
     const std::function<void(const std::string&)>& on_delta, std::string* error,
     const std::function<bool()>& expired) const {
     set_error(error, "");
-    const std::string payload = build_payload(model_, messages, true, tools);
+    const std::string payload = build_payload(model_, messages, true, tools, disable_thinking_);
     const std::string url = api_base_ + "/chat/completions";
     const int attempts = 1 + max_retries_;
     std::string last_error;

@@ -17,6 +17,9 @@ namespace qlume {
 struct IntentInput {
     std::string current;
     bool group = false, media = false, candidate = false;
+    int recent_images = 0;
+    bool quoted = false, audio = false, awaiting = false;
+    std::string previous_type, active;
 };
 
 struct IntentResult {

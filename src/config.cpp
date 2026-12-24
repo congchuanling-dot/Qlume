@@ -119,6 +119,8 @@ std::optional<AppConfig> load_config(const std::string& path) {
             r.cold_timeout_ms = value.value(kColdTimeoutMs, r.cold_timeout_ms);
             r.history_turns = value.value(kHistoryTurns, r.history_turns);
             r.disable_thinking = value.value(kDisableThinking, r.disable_thinking);
+            r.fast_chat = value.value(kFastChat, r.fast_chat);
+            r.local_embedding = value.value(kLocalEmbedding, r.local_embedding);
         };
         if (j.contains(config_keys::kIntentRouter)) configure_router(j.at(config_keys::kIntentRouter));
         const auto config_dir = path.substr(0, path.find_last_of("/\\") + 1);

@@ -112,6 +112,9 @@ int main(int argc, char* argv[]) try {
                       << (router.available() ? "ready" : "fallback") << '\n';
         }
         const auto& media = cfg->features.media;
+        std::cout << "intent options (config): fast_chat="
+                  << (cfg->intent_router.fast_chat ? "on" : "off")
+                  << " local_embedding=" << (cfg->intent_router.local_embedding ? "on" : "off") << '\n';
         std::cout << "config check OK\n"
                   << "speech config (offline): ASR=" << (qlume::can_transcribe(media) ? "on" : "off")
                   << " TTS=" << (qlume::can_synthesize(media) ? "on" : "off") << '\n'
@@ -338,13 +341,14 @@ int main(int argc, char* argv[]) try {
             const auto record = qlume::to_group_message(*msg);
             if (record.group_id > 0 && record.message_id != 0) store.append(record);
             auto* candidate = cfg->intent_router.enabled ? &msg->intent_candidate : nullptr;
-            if (bot.is_followup(*msg, candidate)) msg->reply_to_bot = true;
+            if (bot.is_followup(*msg, candidate, &msg->awaiting_details)) msg->reply_to_bot = true;
             // 群聊防机器人互刷：只拦截会触发回复的消息
             if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg) &&
                 qlume::intervention(msg->text) != qlume::Intervention::kStop) {
                 std::string reason;
                 if (!loop_guard.allow(msg->peer_id, msg->sender_id, msg->mentioned,
-                                      msg->reply_to_bot, qlume::now_epoch_seconds(), &reason)) {
+                                      msg->reply_to_bot && !msg->intent_candidate,
+                                      qlume::now_epoch_seconds(), &reason)) {
                     std::cerr << "[loop_guard] 拦截群 " << msg->peer_id << " 用户 "
                               << msg->sender_id << "：" << reason << "\n";
                     return;

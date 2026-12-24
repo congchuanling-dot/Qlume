@@ -24,15 +24,16 @@ def errors(expected, actual):
     issues = []
     if actual["status"] != "ok":
         issues.append(actual["status"])
-    for key in ("search", "reply", "followup", "intent", "quote"):
+    for key in ("search", "reply", "followup", "intent", "quote", "control", "combined",
+                "accepted", "image_ref", "memory", "target"):
         if key not in expected:
             continue
         if key == "reply" and expected[key] == "audio" and actual[key] in ("voice", "read"):
             continue
         if actual[key] != expected[key]:
             issues.append(key)
-    if expected.get("history") and expected["search"] == "required":
-        if not any(name in actual["query"].lower() for name in ("华为", "mate")):
+    if expected.get("reference_any"):
+        if not any(name in actual["query"].lower() for name in expected["reference_any"]):
             issues.append("reference")
     return issues
 
@@ -40,7 +41,9 @@ def errors(expected, actual):
 def evaluate(exe, items, workers):
     def run(batch):
         inputs = "".join(json.dumps({k: v for k, v in x.items()
-                                     if k in ("text", "group", "history")}, ensure_ascii=False)
+                                     if k in ("text", "group", "history", "candidate", "active",
+                                              "media", "quoted", "recent_images", "audio",
+                                              "previous_type", "awaiting")}, ensure_ascii=False)
                          + "\n" for x in batch)
         result = subprocess.run([str(exe), "--eval"], input=inputs, text=True, encoding="utf-8",
                                 stdout=subprocess.PIPE, cwd=ROOT, check=True, timeout=15 * len(batch) + 15)
@@ -59,8 +62,11 @@ def main():
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--report", type=Path, default=ROOT / "build/intent-eval.json")
+    parser.add_argument("--category", help="仅评测指定用例分组")
     args = parser.parse_args()
     items = cases()
+    if args.category:
+        items = [item for item in items if item.get("category") == args.category]
     print("Synthetic cases", len(items), flush=True)
     if not args.live:
         return

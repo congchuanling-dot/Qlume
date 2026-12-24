@@ -1,5 +1,9 @@
 #pragma once
 
+#include <deque>
+#include <mutex>
+#include <utility>
+
 #include "qlume/conversation.hpp"
 #include "qlume/core/intent.hpp"
 #include "qlume/core/memory.hpp"
@@ -20,9 +24,11 @@ public:
     void run_schedule(const std::atomic<bool>& stop);
 
 private:
-    std::optional<IntentResult> classify(const MergedMessage& msg,
+    std::optional<IntentResult> classify(const MergedMessage& msg, IntentInput input,
                                          const std::vector<ChatMessage>& history,
                                          bool paused, bool plain, bool voice, TurnTrace& trace) const;
+    std::string combined_reminder(const MergedMessage& msg, Scope scope, ToolContext ctx,
+                                  const std::string& clause, TurnTrace& trace);
     bool turn(MergedMessage msg, std::int64_t self, TurnTrace& trace);
     bool send(const MergedMessage& msg, ReplySegment part, TurnTrace& trace, bool first = true);
     ToolContext tool_context(Scope scope, SenderRole role, bool mcp,
@@ -47,6 +53,9 @@ private:
     std::vector<std::string> roots_;
     std::atomic<int> media_seq_{0};
     RecentImages images_;
+    RecentReplies replies_;
+    std::mutex digest_mutex_;
+    std::deque<std::pair<std::int64_t, std::int64_t>> digest_ids_;
 };
 
 }  // namespace qlume

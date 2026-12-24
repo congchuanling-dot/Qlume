@@ -136,17 +136,59 @@ void RecentImages::remember(const SessionKey& key, const std::vector<std::string
     entries_.push_back({key, images, now + std::chrono::minutes(2), bytes});
 }
 
-std::vector<std::string> RecentImages::lookup(const SessionKey& key, const std::string& text) {
+std::vector<std::string> RecentImages::legacy_lookup(const SessionKey& key, const std::string& text) {
     if (text.find("这张图") == std::string::npos && text.find("上张图") == std::string::npos &&
         text.find("刚才那张") == std::string::npos && text.find("刚才的图") == std::string::npos &&
         text.find("图里") == std::string::npos && text.find("上一张") == std::string::npos) return {};
+    return lookup(key, -1);
+}
+
+int RecentImages::count(const SessionKey& key) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
     while (!entries_.empty() && entries_.front().expires <= now) entries_.pop_front();
     for (const auto& item : entries_) {
-        if (item.key == key) return item.images;
+        if (item.key == key) return static_cast<int>(item.images.size());
+    }
+    return 0;
+}
+
+std::vector<std::string> RecentImages::lookup(const SessionKey& key, int image_ref) {
+    if (image_ref == 0) return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& item : entries_) {
+        if (!(item.key == key) || item.expires <= now) continue;
+        if (image_ref == -1) return item.images;
+        if (image_ref > 0 && image_ref <= static_cast<int>(item.images.size()))
+            return {item.images[image_ref - 1]};
     }
     return {};
+}
+
+void RecentReplies::delivered(const SessionKey& key, LastReply value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = replies_.begin(); it != replies_.end();) {
+        if (it->second.until <= now) it = replies_.erase(it);
+        else ++it;
+    }
+    if (replies_.size() >= 256 && !replies_.count(key)) {
+        auto oldest = std::min_element(replies_.begin(), replies_.end(),
+            [](const auto& a, const auto& b) { return a.second.until < b.second.until; });
+        replies_.erase(oldest);
+    }
+    value.until = now + std::chrono::minutes(2);
+    value.question = truncate_utf8_tail(value.question, 1500);
+    value.answer = truncate_utf8_tail(value.answer, 8192);
+    replies_[key] = std::move(value);
+}
+
+LastReply RecentReplies::last(const SessionKey& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = replies_.find(key);
+    if (it == replies_.end() || it->second.until <= std::chrono::steady_clock::now()) return {};
+    return it->second;
 }
 
 ModelInput prepare_input(const AppConfig& config, GroupStore& store, OnebotClient& client,
@@ -276,7 +318,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                    AiClient* routed, const ToolRegistry& tools, ToolContext context,
                    const MergedMessage& msg, const std::vector<ChatMessage>& messages,
                    StickerLibrary& stickers, const std::vector<std::string>& image_roots,
-                   TurnTrace& trace, VoiceOutput output) {
+                   TurnTrace& trace, VoiceOutput output, const std::string& receipt) {
     const bool allow_voice = output == VoiceOutput::kModelChoice;
     const bool force_voice = output == VoiceOutput::kSpeak;
     const bool is_group = msg.key.type == MessageType::kGroup;
@@ -310,6 +352,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                 failed = true;
                 return;
             }
+            if (trace.first_delivery < 0) trace.first_delivery = ms(Clock::now() - msg.received_at);
             if (!delivered.empty()) delivered += "\n";
             for (const auto& part : parts) {
                 switch (part.kind) {
@@ -375,6 +418,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                 // 已选语音时保留完整回答。禁止把模型前言或分段气泡提前投递成文字。
                 if (force_voice) return;
                 pending += chunk;
+                if (!receipt.empty()) return;
                 // 工具轮可能先输出解释再调用工具；确认是最终答案后再发。
                 while (emitted + static_cast<int>(staged.size()) < limit - 1 && !is_noreply(pending)) {
                     const auto marker = pending.find("[[split]]");
@@ -461,6 +505,10 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
         if (context.reminders && !emitted && !expired() &&
             (!reply || reply->empty() || is_noreply(*reply)) && !context.reminders->fallback().empty())
             reply = context.reminders->fallback();
+        if (!receipt.empty() && !expired()) {
+            if (!reply || reply->empty() || is_noreply(*reply)) reply = receipt + " 资料暂时没查到。";
+            else *reply = receipt + "\n" + *reply;
+        }
         if (reply && !is_noreply(*reply) && !expired()) {
             if (voice) {
                 auto text = strip_markdown_light(strip_noreply_markers(*reply));
@@ -478,6 +526,7 @@ std::string answer(const AppConfig& config, OnebotClient& client, AiClient& prim
                         client.send_private_msg(msg.key.peer_id, parts, config.send_timeout_ms);
                     trace.send += ms(Clock::now() - sent_at);
                     if (ok) {
+                        trace.first_delivery = ms(Clock::now() - msg.received_at);
                         delivered = text;
                         trace.outcome = "voice";
                     }

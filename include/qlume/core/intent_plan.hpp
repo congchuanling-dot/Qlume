@@ -21,6 +21,11 @@ struct IntentPlan {
     bool deep = false, followup = false, memory = false;
     double confidence = 0;
     int count = 0;
+    // 语义引用只描述目标，实际内容和作用域由应用层解析。
+    std::string target = "unknown", control = "continue";
+    std::string network_subject, source, reminder_source;
+    int image_ref = 0;   // 0 不引用，1..8 指定上一批图片，-1 表示整批
+    bool lightweight = false;
 };
 
 std::string_view label(SearchMode value);

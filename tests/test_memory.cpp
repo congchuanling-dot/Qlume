@@ -64,6 +64,15 @@ int main() {
         auto got = m.retrieve(100, "我想喝咖啡", 5);
         assert(!got.empty());
         assert(got[0].content == "喜欢喝咖啡");
+        assert(m.snapshot(100)[0].hit_count == 0);
+        m.confirm_recall(100, "private", got);
+        assert(m.snapshot(100)[0].hit_count == 1);
+        assert(m.retrieve(100, "今天的天气", 5).empty());
+        auto unrelated = [](const auto& input) {
+            assert(input.size() == 2);
+            return std::vector<std::vector<float>>{{1, 0}, {0, 1}};
+        };
+        assert(m.retrieve(100, "咖啡期货价格", 5, "private", unrelated).empty());
         const std::int64_t id = got[0].id;
 
         // 更新 / 删除
@@ -92,8 +101,8 @@ int main() {
         assert(m.retrieve(100, "约定", 5, "group:888").empty());
         // 私聊检索只会看到 private 作用域的记忆，不会串到 A 群
         const auto private_hits = m.retrieve(100, "约定", 5, "private");
-        assert(private_hits.size() == 1);
-        assert(private_hits[0].content == "私聊里说的偏好");
+        assert(private_hits.empty());  // 无关的同一人事实也不能强行填入提示
+        assert(m.retrieve(100, "私聊", 5, "private").size() == 1);
 
         // 不同会话独立滑窗
         m.add_turn(group_a, Role::kUser, "A群消息");

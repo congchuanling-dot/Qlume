@@ -61,7 +61,7 @@ struct ChatMessage {
 class AiClient {
 public:
     AiClient(std::string api_base, std::string api_key, std::string model,
-             int timeout_ms = 60000, int max_retries = 2);
+             int timeout_ms = 60000, int max_retries = 2, bool disable_thinking = false);
 
     // 发送多轮对话，返回助手回复文本；失败返回 nullopt 并写入 error
     std::optional<std::string> chat(const std::vector<ChatMessage>& messages,
@@ -96,6 +96,7 @@ private:
     std::string model_;
     int timeout_ms_;
     int max_retries_;
+    bool disable_thinking_;
     std::atomic<bool> cancelled_{false};
 };
 

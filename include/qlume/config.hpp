@@ -162,6 +162,8 @@ struct IntentRouterConfig {
     int cold_timeout_ms = 0;   // 0 表示和普通请求相同
     int history_turns = 2;
     bool disable_thinking = false;
+    bool fast_chat = false;        // 简单对话复用意图模型，优先显式 fast
+    bool local_embedding = false;  // 只用本机模型处理个人事实
 };
 
 struct AppConfig {

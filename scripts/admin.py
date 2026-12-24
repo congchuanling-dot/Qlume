@@ -29,6 +29,11 @@ def snapshot(db, config):
         decisions = {r["turn_id"]: r for r in rows(
             "SELECT * FROM intent_traces WHERE turn_id IN "
             "(SELECT id FROM turn_traces ORDER BY id DESC LIMIT 200)")}
+    if decisions and db.execute("SELECT 1 FROM sqlite_master WHERE name='routing_detail'").fetchone():
+        for extra in rows("SELECT * FROM routing_detail WHERE turn_id IN "
+                          "(SELECT id FROM turn_traces ORDER BY id DESC LIMIT 200)"):
+            if extra["turn_id"] in decisions:
+                decisions[extra["turn_id"]].update(extra)
     for trace in traces:
         trace["tools"] = json.loads(trace["tools"])
         trace["decision"] = decisions.get(trace["id"])
@@ -39,6 +44,10 @@ def snapshot(db, config):
               "tts": media.get("tts_model"), "image": media.get("image_model")}
     if config.get("intent_router", {}).get("enabled"):
         models["intent"] = config.get("query_planner", {}).get("model")
+        if config["intent_router"].get("local_embedding"):
+            models["embedding"] = "本机 BGE 中文向量"
+        if config["intent_router"].get("fast_chat") and not models["fast"]:
+            models["fast"] = models["intent"]
     speech = media.get("speech_provider", "auto")
     if speech == "off":
         models["asr"] = models["tts"] = None

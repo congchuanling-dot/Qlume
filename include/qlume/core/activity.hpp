@@ -24,6 +24,9 @@ struct TurnTrace {
     std::string emotion = "-", length = "-";
     int confidence = 0;
     bool followup = false;
+    std::int64_t first_delivery = -1;
+    std::string requested_search, requested_reply, requested_intent, reason, target;
+    bool candidate = false, combined = false;
     std::vector<std::pair<std::string, std::int64_t>> tools;
 };
 

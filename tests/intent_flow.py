@@ -15,11 +15,32 @@ def classify(handler, body):
     data = json.loads(body["messages"][-1]["content"])
     handler.server.classified.append(data)
     q = data["current"]
-    assert set(data) == {"current", "group", "media", "candidate", "history", "date"}
+    assert set(data) <= {"current", "group", "media", "candidate", "history", "date",
+                         "previous_type", "recent_images", "active", "quoted", "audio", "awaiting"}
     assert len(data["history"]) <= 4
     p = dict(intent="ask", search="none", reply="text", followup=False, confidence=.98,
              emotion="neutral", length="normal")
-    if q == "帮我道声早安，台词是早上好":
+    if data["candidate"]:
+        p.update(target="bot", followup=True)
+    if data.get("active"):
+        choice = {"你先歇一会，等我补充": "stop", "换成后面这个": "replace",
+                  "再限定五百块": "append"}.get(q, "continue")
+        p = dict(target="bot", control=choice, source=q, confidence=.97, followup=True)
+    elif q in ("查成都天气，半个钟头后叫我喝水", "查成都天气，如果下雨，半个钟头后叫我喝水"):
+        p.update(search="required", query="weather chengdu", reminder_source="半个钟头后叫我喝水")
+    elif q == "帮我查一下为什么手机不能联网":
+        p.update(search="required", query="mobile network", network_subject="手机不能联网",
+                 source="帮我查一下")
+    elif q == "右上角的红字是什么意思":
+        assert data["recent_images"] == 1
+        p.update(image_ref=1, followup=True)
+    elif q == "别看上一张了，单聊这个概念":
+        assert data["recent_images"] == 1
+    elif q == "读懂这段引用":
+        assert data["quoted"] and data["media"]
+    elif q == "同事们我们先开会":
+        p.update(target="other", followup=False)
+    elif q == "帮我道声早安，台词是早上好":
         p.update(reply="read", quote="早上好", source="帮我道声早安")
     elif q == "念刚才那句":
         p.update(reply="replay", source=q, followup=True)
@@ -76,6 +97,20 @@ def respond(body, delta, question):
     names = [x["function"]["name"] for x in body.get("tools", [])]
     assert "reply_with_voice" not in names
     messages = body["messages"]
+    if "manage_reminder" in names and "【完整原话】" in str(messages):
+        assert "查成都天气" in str(messages) and "核查资料" not in str(messages)
+        assert question == "半个钟头后叫我喝水"
+        if "如果下雨" in str(messages):
+            delta(content="这是条件提醒，不要执行")
+            return
+        # 主模型有时会逐字摘录整句，仍须与分类器定位的提醒子句吻合。
+        source = "查成都天气，半个钟头后叫我喝水"
+        params = body["tools"][0]["function"]["parameters"]["properties"]
+        assert params["action"]["enum"] == ["create"]
+        args = dict(action="create", source=source, task="喝水", delay_seconds=1800)
+        delta(tool_calls=[dict(index=0, id="timer-mixed",
+                               function=dict(name="manage_reminder", arguments=json.dumps(args)))])
+        return
     if "manage_reminder" in names and reminder_flow.model_reply(messages, names, delta, question):
         return
     prompt = messages[0]["content"]
@@ -83,7 +118,34 @@ def respond(body, delta, question):
         delta(content="可选搜索完成")
         return
     q = question.strip()
-    if q == "陪我坐坐好吗":
+    if q == "先给我一份完整方案":
+        time.sleep(.65)
+        delta(content="这是被取消的旧回答")
+    elif q == "换成后面这个":
+        delta(content="替换成功")
+    elif q.endswith("再限定五百块"):
+        assert "先给我一份完整方案" in q
+        delta(content="补充成功")
+    elif q in ("查成都天气，半个钟头后叫我喝水", "查成都天气，如果下雨，半个钟头后叫我喝水"):
+        assert not names
+        if "无法联网核实" in prompt:
+            delta(content="天气暂时查不到")
+        else:
+            assert "核查资料" in str(messages)
+            delta(content="成都天气已查")
+    elif q == "帮我查一下为什么手机不能联网":
+        assert "核查资料" in str(messages) and not names
+        delta(content="查过了")
+    elif q == "读懂这段引用":
+        assert "引用内容44" in str(messages)
+        delta(content="读懂了")
+    elif q in ("这是刚才的截图", "右上角的红字是什么意思"):
+        assert messages[-1]["content"][-1]["type"] == "image_url"
+        delta(content="有图")
+    elif q == "别看上一张了，单聊这个概念":
+        assert isinstance(messages[-1]["content"], str)
+        delta(content="没有图")
+    elif q == "陪我坐坐好吗":
         assert "感受" in prompt and "一两句" in prompt and body["model"] == "mock-fast"
         delta(content="在呢")
     elif q == "这俩城市哪个更适合旅行":
@@ -117,11 +179,15 @@ def exercise(ws, model, cfg, root):
     db_path = root / "data/qlume.db"
     seq = 1000
 
-    def ask(text, group=0, user=31, at=True, record=False):
+    def ask(text, group=0, user=31, at=True, record=False, photo=False, quote=False):
         nonlocal seq
         seq += 1
         parts = [dict(type="record", data=dict(file="voice.silk"))] if record else [
             dict(type="text", data=dict(text=text))]
+        if photo:
+            parts.append(dict(type="image", data=dict(url=f"http://127.0.0.1:{model.server_port}/photo.png")))
+        if quote:
+            parts.insert(0, dict(type="reply", data=dict(id="44")))
         if at and group:
             parts.insert(0, dict(type="at", data=dict(qq="99")))
         ws.send(json.dumps(dict(post_type="message", message_type="group" if group else "private",
@@ -140,7 +206,8 @@ def exercise(ws, model, cfg, root):
         else:
             if group:
                 assert parts[0] == dict(type="at", data=dict(qq=str(user)))
-            assert expected in parts[-1]["data"]["text"], parts
+            for fragment in expected if isinstance(expected, tuple) else [expected]:
+                assert fragment in parts[-1]["data"]["text"], parts
         ws.send(json.dumps(dict(status="ok", retcode=0, echo=action["echo"])))
         time.sleep(.08)
 
@@ -192,12 +259,53 @@ def exercise(ws, model, cfg, root):
     ask("同事们我们先开会", group=789, at=False)
     silent()
     assert model.classified[-1]["candidate"]
+    # 第一次插话判断为发给同事，随后无 @ 的追问仍送入模型。
+    check("念刚才那句", "record", group=789, at=False)
+    assert model.spoken[-1] == "这是语音测试"
     check("我错过了群里啥，念给我听", "record", group=789)
+    check("念刚才那句", "record", group=789, at=False)
+    assert model.spoken[-1] == "聊了周末的安排。"
+    assert model.classified[-1]["previous_type"] == "digest"
     check("我错过了群里啥，念给我听", "record", group=789, user=42)
     check("我想看一棵松树的插画", "image")
     check("半个钟头后叫我喝水", "半小时")
     check("半个钟头后叫我喝水", "半小时", user=42)
     check("你自己看要不要查", "可选搜索完成", user=42)
+    check("这是刚才的截图", "有图", user=66, photo=True)
+    check("右上角的红字是什么意思", "有图", user=66)
+    check("别看上一张了，单聊这个概念", "没有图", user=66)
+    check("读懂这段引用", "读懂了", user=67, quote=True)
+    check("帮我查一下为什么手机不能联网", "查过了", user=68)
+    combined = "查成都天气，半个钟头后叫我喝水"
+    check(combined, ("成都天气已查", "喝水这事我记下了"), user=69)
+    check("查成都天气，如果下雨，半个钟头后叫我喝水", ("成都天气已查", "还没设上"), user=71)
+    with closing(sqlite3.connect(db_path)) as db:
+        assert admin.change(db, dict(action="switch", name="reminders", paused=True))
+        db.commit()
+        check(combined, ("成都天气已查", "提醒这会儿关着"), user=72)
+        assert admin.change(db, dict(action="switch", name="reminders", paused=False))
+        assert admin.change(db, dict(action="switch", name="tools", paused=True))
+        db.commit()
+        check(combined, ("天气暂时查不到", "没法设置提醒"), user=73)
+        assert admin.change(db, dict(action="switch", name="tools", paused=False))
+        db.commit()
+        assert db.execute("SELECT user_id,content FROM reminders WHERE user_id IN (69,71,72,73)").fetchall() == [(69, "喝水")]
+    for control, expected in [("你先歇一会，等我补充", None), ("换成后面这个", "替换成功"),
+                              ("再限定五百块", "补充成功")]:
+        previous = len(model.classified)
+        ask("先给我一份完整方案", user=70)
+        for _ in range(80):
+            if len(model.classified) > previous:
+                break
+            time.sleep(.02)
+        time.sleep(.07)
+        ask(control, user=70)
+        if expected:
+            receive(expected, user=70)
+        else:
+            time.sleep(.6)
+            silent()
+    print("PASS semantic interruption, digest replay, unrelated chat, image context and mixed jobs")
     before = len(model.requests_seen)
     check("离线限定，别联网", "正常文字")
     check("请联网找一份报告", "正常文字")
@@ -235,6 +343,9 @@ def exercise(ws, model, cfg, root):
         rows = [x["decision"] for x in snapshot["traces"] if x["decision"]]
         assert {"invalid", "timeout", "cancelled", "paused", "uncertain", "ok"} <= {r["status"] for r in rows}
         assert {"tts_fallback", "ignored", "voice", "image", "text"} <= {r["outcome"] for r in rows}
+        assert any(r.get("combined") and r["first_delivery"] >= 0 for r in rows)
+        assert any(r.get("reason") == "not_addressed" for r in rows)
+        assert any(r.get("proposed_search") == "required" and r["search"] == "forbidden" for r in rows)
         assert all(term not in json.dumps(rows, ensure_ascii=False) for term in ("台词", "London", "喝水"))
         action = dict(action="flag_intent", id=rows[0]["turn_id"], flagged=True)
         assert admin.change(db, action)

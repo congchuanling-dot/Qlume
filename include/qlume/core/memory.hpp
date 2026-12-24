@@ -75,7 +75,10 @@ public:
                                           const std::string& persona, const std::string& text,
                                           const std::vector<std::string>& image_urls,
                                           const std::string& group_context,
-                                          const Embed& embed = {});
+                                          const Embed& embed = {}, bool recall = true,
+                                          std::vector<MemoryFact>* selected = nullptr);
+    void confirm_recall(std::int64_t user_id, const std::string& scope,
+                        const std::vector<MemoryFact>& selected);
     // 记录本轮对话，并在滑窗溢出时用 LLM 做滚动总结 + 长期记忆巩固
     void record_and_consolidate(AiClient& ai, const SessionKey& key, std::int64_t user_id,
                                 const std::string& user_text, const std::string& reply);

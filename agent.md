@@ -65,6 +65,7 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | intent_router | `net/intent_router.hpp/.cpp` | 读取意图提示、请求有时限的分类与取消 | intent_plan, util |
 | voice_reply | `core/voice_reply.hpp/.cpp` | 模型选择语音回复的工具定义、提示词与本轮原话校验 | net/ai 类型, util |
 | reminders | `core/reminders.hpp/.cpp` | LLM 提醒工具、原文和时间校验、改期及投递文案 | activity, agent |
+| 本机向量 | `scripts/local_embedding.py` | 由 net/extensions 传入 JSON，按批在本机运行中文 ONNX 模型 | 可选 Python、NumPy、ONNX Runtime、tokenizers |
 | 意图评测 | `tests/eval_intent.py` 和 `tests/intent_cases.json` | 合成用例，只有显式 --live 发起模型请求 | test_intent_router |
 | activity | `core/activity.hpp/.cpp` | SQLite 性能追踪、定时任务、暂停项 | SQLite |
 | extensions | `net/extensions.hpp/.cpp` | WinHTTP 语音、图片、向量和 MCP 协议适配 | agent, util |
@@ -84,6 +85,7 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | WS 接收线程 | 收事件 → 解析 → 群消息写 SQLite → `bot.on_message` | **禁止做网络调用**，只做本地入库与写防抖缓冲 |
 | 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
 | Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（群内按群号和发送者区分）（`busy_` 集合保证） |
+| 对话控制线程 | 仅在旧回答尚未完成时判断停止、改问或补充 | 推理期间释放调度锁，按取消标记和消息版本复核。写工具开始后禁止重跑原请求 |
 | 定时线程 | 写健康状态，领取到期提醒并等待回执 | 独立连接，领取完成后再投递，关闭 OneBot 前退出 |
 | 工具并发 | 每轮等待读取结果后按请求顺序装配 | 只并行无副作用的只读工具，MCP 串行，提醒工具独占会话当轮 |
 | 发送 | Worker 线程调 `send_*_msg`（带 echo 等待回执） | 分片串行确认发送；`send_raw` 内部加锁 |
@@ -171,6 +173,7 @@ cmake --build --preset win64
 .\build\test_agent.exe
 .\build\test_tools.exe
 .\build\test_features.exe
+.\build\test_intent_router.exe
 python -X utf8 tests/test_pipeline.py
 ```
 

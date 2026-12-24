@@ -28,11 +28,23 @@ int evaluate() {
             history.push_back({history.size() % 2 ? Role::kAssistant : Role::kUser, item});
         }
         const auto start = steady_now_ms();
-        auto result = router.classify({input, group}, history);
+        IntentInput context{input, group, row.value("media", false), row.value("candidate", false)};
+        context.active = row.value("active", "");
+        context.previous_type = row.value("previous_type", "");
+        context.recent_images = row.value("recent_images", 0);
+        context.awaiting = row.value("awaiting", false);
+        context.quoted = row.value("quoted", false);
+        context.audio = row.value("audio", false);
+        auto result = router.classify(context, history);
         auto p = result.plan;
-        apply_intent_policy(p, input, group, false, true, true);
+        const bool accepted = apply_intent_policy(p, input, group, context.candidate,
+                                                  true, !context.media && !context.quoted);
         std::cout << Json{{"status", result.status}, {"ms", steady_now_ms() - start},
             {"intent", p.intent}, {"search", label(p.search)}, {"reply", label(p.reply)},
+            {"accepted", accepted && result.valid()}, {"target", p.target}, {"control", p.control},
+            {"image_ref", p.image_ref}, {"combined", !p.reminder_source.empty()},
+            {"memory", p.memory}, {"raw_search", label(result.plan.search)},
+            {"grounded_exception", !result.plan.network_subject.empty()},
             {"followup", p.followup}, {"query", p.query}, {"quote", p.quote}}.dump() << std::endl;
     }
     return 0;
@@ -72,7 +84,47 @@ void parse_tests() {
     }
 }
 
+void semantic_tests() {
+    const std::string question = "帮我查一下为什么手机不能联网";
+    Json j{{"intent","ask"}, {"search","required"}, {"query","手机网络故障"},
+           {"reply","text"}, {"confidence",.96}, {"length","short"}, {"emotion","neutral"},
+           {"followup",false}, {"network_subject","手机不能联网"}, {"source","帮我查一下"}};
+    auto decide = [&](const std::string& text) {
+        auto p = parse_intent_plan(j.dump(), text);
+        assert(p && apply_intent_policy(*p, text, false, false, true, true));
+        return p->search;
+    };
+    assert(decide(question) == SearchMode::kRequired);
+    assert(decide(question + "，但这次别联网") == SearchMode::kForbidden);
+    j["network_subject"] = "别联网";
+    j["source"] = "现在查官网";
+    assert(decide("刚才说别联网，现在查官网") == SearchMode::kRequired);
+    j["network_subject"] = "编造";
+    assert(!parse_intent_plan(j.dump(), question));
+    j.erase("network_subject");
+    j["image_ref"] = 9;
+    assert(!parse_intent_plan(j.dump(), question));
+    j.erase("image_ref");
+    j["reminder_source"] = "半个钟头后叫我喝水";
+    j["source"] = "查天气";
+    assert(!parse_intent_plan(j.dump(), "查天气"));
+    const auto both = "查天气，半个钟头后叫我喝水";
+    auto p = parse_intent_plan(j.dump(), both);
+    assert(p && apply_intent_policy(*p, both, false, false, true, true));
+    assert(p->search == SearchMode::kRequired && !p->reminder_source.empty());
+    assert(apply_intent_policy(*p, both, false, false, true, false));
+    assert(p->reminder_source.empty());
+    p->followup = true;
+    p->target = "other";
+    assert(!apply_intent_policy(*p, both, true, true, true, true));
+}
+
 void policy_tests() {
+    IntentPlan quoted;
+    quoted.confidence = .99;
+    quoted.reply = ReplyMode::kReplay;
+    assert(apply_intent_policy(quoted, "读这条", true, false, true, false));
+    assert(quoted.reply == ReplyMode::kVoice);  // 先取引用内容，不回放上一句。
     IntentPlan p;
     p.confidence = 0.96;
     p.search = SearchMode::kRequired;
@@ -82,6 +134,7 @@ void policy_tests() {
     assert(p.search == SearchMode::kForbidden && p.query.empty() && p.reply == ReplyMode::kText);
     assert(!apply_intent_policy(p, "其他人", true, true, true, true));
     p.followup = true;
+    p.target = "bot";
     p.intent = "draw";
     assert(apply_intent_policy(p, "第二个", true, true, true, true));
     assert(p.intent == "ask");
@@ -151,5 +204,6 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--eval") return evaluate();
     parse_tests();
     policy_tests();
+    semantic_tests();
     std::cout << "intent router tests passed\n";
 }

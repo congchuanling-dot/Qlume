@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 
+#include "qlume/core/intent_policy.hpp"
 #include "qlume/util/file_utils.hpp"
 #include "qlume/util/http_utils.hpp"
 #include "qlume/util/json_keys.hpp"
@@ -16,6 +17,33 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Json = nlohmann::json;
+
+// 改口判断不生成回复、不规划工具，也不能从旧问题里取出操作指令。
+constexpr auto kControlPrompt =
+    "你是 QQ 意图分类器。机器人正在回答 active，判断同一人的新发言 current。只输出 JSON "
+    R"({"control":"continue|stop|replace|append","target":"bot|other|unknown",)"
+    R"("followup":true,"confidence":0.97,"source":"当前原话"})"
+    "。要求停止或先等选 stop，纠正原问题、变更目标选 replace，追加约束或要求一并考虑"
+    "其他因素选 append。独立问题、转述、给别人指令选 continue。私聊默认 target=bot。"
+    "群内未点名时必须明确在跟机器人说话，否则 continue。stop、replace、append 要"
+    " followup=true，source 精确复制 current 中表达改口的短句。不要回答问题。";
+
+std::optional<IntentPlan> control_plan(const std::string& raw, const std::string& current) {
+    using namespace intent_keys;
+    auto j = Json::parse(raw, nullptr, false);
+    if (!j.is_object() || !j.contains(kControl) || !j.contains(kTarget)) return {};
+    for (const auto& item : j.items()) {
+        const auto& key = item.key();
+        if (key != kControl && key != kTarget && key != kFollowup &&
+            key != kConfidence && key != kSource) return {};
+    }
+    j[kIntent] = "ask";
+    j[kSearch] = "none";
+    j[kReply] = "text";
+    j[kEmotion] = "neutral";
+    j[kLength] = "normal";
+    return parse_intent_plan(j.dump(), current);
+}
 
 Json recent(const std::vector<ChatMessage>& history, int turns) {
     Json rows = Json::array();
@@ -65,10 +93,32 @@ IntentResult IntentRouter::classify(const IntentInput& input,
     Json user{{kCurrent, input.current}, {kGroup, input.group}, {kMedia, input.media},
               {kCandidate, input.candidate}, {kDate, format_local_time(now_epoch_seconds()).substr(0, 10)},
               {kHistory, recent(history, cfg_.history_turns)}};
-    Json body{{ai_keys::kModel, model_}, {ai_keys::kTemperature, 0}, {ai_keys::kMaxTokens, 320},
+    if (input.recent_images > 0) user[kRecentImages] = input.recent_images;
+    if (input.quoted) user[kQuoted] = true;
+    if (input.audio) user[kAudio] = true;
+    if (input.awaiting) user[kAwaiting] = true;
+    if (!input.previous_type.empty()) user[kPreviousType] = input.previous_type;
+    if (!input.active.empty()) user[kActive] = truncate_utf8_tail(input.active, 800);
+    const bool control = !input.active.empty();
+    std::string system = control ? kControlPrompt : prompt_;
+    if (!control && input.candidate)
+        system += "\n本轮群内未点名，必填 target。若紧接你的回答、继续要求解释或补充已问的细节，"
+                  "选 target=bot 且 followup=true。转向第三人时选 other。禁止回显输入字段。";
+    if (!control && input.previous_type == "digest")
+        system += "\n刚刚已发送群总结。只要求再听一遍刚才内容要用 ask + replay；"
+                  "要求重新汇总新的群记录才是 digest。";
+    if (!control && input.recent_images > 0)
+        system += "\n查看上一批中的一张时 image_ref 必须是从 1 开始的编号。"
+                  "用户说第二张就填 2，只有明确要求同时看多张才填 -1。";
+    if (!control && forbids_network(input.current))
+        system += "\n核实有否当前禁网指令。若明确要求查证网络故障或已撤销旧限制，必填 "
+                  "network_subject（包含否定词的故障或过时禁令原文），source（单独的"
+                  "肯定请求原话，不要整句），search=required 和公开 query。真禁令仍 forbidden。";
+    Json body{{ai_keys::kModel, model_}, {ai_keys::kTemperature, 0},
+              {ai_keys::kMaxTokens, control ? 144 : 320},
               {ai_keys::kResponseFormat, {{ai_keys::kType, "json_object"}}},
               {ai_keys::kMessages, Json::array({
-                  {{ai_keys::kRole, "system"}, {ai_keys::kContent, prompt_}},
+                  {{ai_keys::kRole, "system"}, {ai_keys::kContent, std::move(system)}},
                   {{ai_keys::kRole, "user"}, {ai_keys::kContent, user.dump()}}})}};
     if (cfg_.disable_thinking) body[kThinking] = {{ai_keys::kType, "disabled"}};
     {
@@ -109,8 +159,22 @@ IntentResult IntentRouter::classify(const IntentInput& input,
         if (choice.contains(ai_keys::kFinishReason) &&
             json_field_str(choice, ai_keys::kFinishReason) != "stop") return {{}, "invalid"};
         const auto& message = choice.at(ai_keys::kMessage);
-        const auto parsed = parse_intent_plan(json_field_str(message, ai_keys::kContent), input.current);
+        auto content = json_field_str(message, ai_keys::kContent);
+        // 某些模型会照抄未点名标志。只能去掉与请求完全一致的布尔值，不能改变准入。
+        if (input.candidate && !control) {
+            auto echoed = Json::parse(content, nullptr, false);
+            if (echoed.is_object() && echoed.contains(kCandidate) &&
+                echoed.at(kCandidate).is_boolean() && echoed.at(kCandidate).get<bool>()) {
+                echoed.erase(kCandidate);
+                content = echoed.dump();
+            }
+        }
+        auto parsed = control ? control_plan(content, input.current) :
+                                parse_intent_plan(content, input.current);
         if (!parsed) return {{}, "invalid"};
+        if (parsed->image_ref == -1 && input.recent_images == 1) parsed->image_ref = 1;
+        if (input.previous_type == "digest" && parsed->reply == ReplyMode::kReplay &&
+            parsed->intent == "digest") parsed->intent = "ask";
         return {*parsed, parsed->confidence < 0.65 ? "uncertain" : "ok"};
     } catch (const Json::exception&) {
         return {{}, "invalid"};

@@ -39,7 +39,11 @@ Intervention intervention(const std::string& text) {
                             "取消回答", "停止生成", "停一下", "不用回答了"}) {
         if (s == word) return Intervention::kStop;
     }
-    if (begins(s, {"重来，", "算了，改成", "不对，我是说", "打断一下，", "重来一下，"}))
+    // 仅旧模式使用改口前缀，统一全角与半角标点。
+    auto normalized = s;
+    if (const auto comma = normalized.find(','); comma != std::string::npos)
+        normalized.replace(comma, 1, "，");
+    if (begins(normalized, {"重来，", "算了，改成", "不对，我是说", "打断一下，", "重来一下，"}))
         return Intervention::kReplace;
     return Intervention::kNone;
 }

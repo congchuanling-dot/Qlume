@@ -225,13 +225,25 @@ std::optional<std::string> generate_image(const MediaConfig& cfg, const std::str
     return "base64://" + data;
 }
 
-std::vector<std::vector<float>> embed_texts(const AiConfig& cfg, const std::vector<std::string>& texts) {
-    if (cfg.model.empty() || texts.empty() || texts.size() > 33) return {};
-    std::vector<HttpHeader> headers{{"Content-Type", "application/json"}};
-    if (!authenticate(headers, cfg.api_key_env)) return {};
-    const Json request{{kModel, cfg.model}, {kInput, texts}};
-    const auto raw = http_request("POST", cfg.api_base + "/embeddings", headers, request.dump(),
-                                  cfg.timeout_ms, {6 * 1024 * 1024, true});
+std::vector<std::vector<float>> embed_texts(const AiConfig& cfg,
+                                            const std::vector<std::string>& texts,
+                                            const std::string& local_python) {
+    if (texts.empty() || texts.size() > 33) return {};
+    std::optional<std::string> raw;
+    if (!local_python.empty()) {
+        auto result = run_process(local_python, {"-X", "utf8", "scripts/local_embedding.py"},
+                                  3500, 2 * 1024 * 1024, Json(texts).dump());
+        if (!result.started || result.timed_out || result.output_truncated || result.exit_code)
+            return {};
+        raw = std::move(result.output);
+    } else {
+        if (cfg.model.empty()) return {};
+        std::vector<HttpHeader> headers{{"Content-Type", "application/json"}};
+        if (!authenticate(headers, cfg.api_key_env)) return {};
+        const Json request{{kModel, cfg.model}, {kInput, texts}};
+        raw = http_request("POST", cfg.api_base + "/embeddings", headers, request.dump(),
+                           cfg.timeout_ms, {6 * 1024 * 1024, true});
+    }
     if (!raw) return {};
     const auto j = Json::parse(*raw, nullptr, false);
     if (!j.is_object() || !j.contains(kData) || !j[kData].is_array() ||

@@ -37,7 +37,8 @@ std::optional<IntentPlan> parse_intent_plan(const std::string& raw, const std::s
     if (!j.is_object()) return {};
     for (const auto& item : j.items()) {
         if (!member(item.key(), {kTopic, kVariants, kSteps, kIntent, kSearch, kQuery, kDeep, kReply, kQuote, kSource,
-                kCount, kFollowup, kEmotion, kLength, kConfidence, kMemory})) return {};
+                kCount, kFollowup, kEmotion, kLength, kConfidence, kMemory, kTarget, kControl,
+                kImageRef, kNetworkSubject, kReminderSource, kLightweight})) return {};
     }
     auto str = [&](const char* key) { return trim_whitespace(json_field_str(j, key)); };
     IntentPlan p;
@@ -57,8 +58,27 @@ std::optional<IntentPlan> parse_intent_plan(const std::string& raw, const std::s
         !j.contains(kFollowup) || !j.at(kFollowup).is_boolean()) return {};
     p.confidence = j.at(kConfidence).get<double>();
     if (!std::isfinite(p.confidence) || p.confidence < 0 || p.confidence > 1) return {};
-    for (auto key : {kDeep, kMemory}) if (j.contains(key) && !j.at(key).is_boolean()) return {};
-    for (auto key : {kSource, kQuote, kQuery}) if (j.contains(key) && !j.at(key).is_string()) return {};
+    for (auto key : {kDeep, kMemory, kLightweight}) if (j.contains(key) && !j.at(key).is_boolean()) return {};
+    for (auto key : {kSource, kQuote, kQuery, kNetworkSubject, kReminderSource, kTarget, kControl}) if (j.contains(key) && !j.at(key).is_string()) return {};
+    p.source = str(kSource);
+    p.network_subject = str(kNetworkSubject);
+    p.reminder_source = str(kReminderSource);
+    p.lightweight = j.value(kLightweight, false);
+    if (j.contains(kTarget)) p.target = str(kTarget);
+    if (j.contains(kControl)) p.control = str(kControl);
+    if (!member(p.target, {"bot", "other", "unknown"}) ||
+        !member(p.control, {"continue", "stop", "replace", "append"})) return {};
+    if (p.control != "continue" && !literal(p.source, current)) return {};
+    if (!p.network_subject.empty() && (!literal(p.network_subject, current) ||
+        !literal(p.source, current) || p.network_subject.size() > 360)) return {};
+    if (!p.reminder_source.empty() && (!literal(p.reminder_source, current) ||
+        p.reminder_source.size() > 600 || p.reminder_source == trim_whitespace(current)))
+        return {};
+    if (j.contains(kImageRef)) {
+        const auto& ref = j.at(kImageRef);
+        if (!ref.is_number_integer() || ref < -1 || ref > 8) return {};
+        p.image_ref = ref.get<int>();
+    }
     p.deep = j.value(kDeep, false);
     p.memory = j.value(kMemory, false);
     p.followup = j.at(kFollowup).get<bool>();

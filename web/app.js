@@ -20,7 +20,7 @@ const controls = [
     ["tools", "Agent 工具", "暂停全部工具，包括联网搜索与群聊总结"],
     ["guest_tools", "访客工具", "仅限制普通访客"],
     ["fast", "轻量模型路由", "暂停后闲聊走主模型"],
-    ["embedding", "云端记忆向量", "暂停后使用本地词项向量"],
+    ["embedding", "记忆语义向量", "暂停本机或远程向量模型，保留本地词项检索"],
     ["media", "媒体服务", "语音识别、朗读和图片生成"],
     ["mcp", "MCP 扩展", "仅限主人私聊的白名单工具"],
     ["reminders", "定时提醒", "恢复后按顺序投递逾期提醒"]
@@ -157,6 +157,9 @@ const intentLabels = {
     image: "图片", tts_fallback: "合成失败转文字", neutral: "平常", sad: "低落", angry: "生气",
     anxious: "焦虑", happy: "开心", short: "简短", normal: "正常", detailed: "详细",
     ok: "已识别", timeout: "超时", invalid: "格式错误", paused: "已暂停", uncertain: "把握不足",
+    not_addressed: "未向我提问", network_guard: "联网限制", tool_scope: "工具范围",
+    voice_unavailable: "语音不可用", reply_mode: "回复调整", bot: "在问我",
+    other: "在问别人", unknown: "指向不明",
     unavailable: "模型未配置", network: "连接异常", busy: "繁忙", skipped: "跳过", "-": "—"
 };
 function intents() {
@@ -180,8 +183,10 @@ function intents() {
         cell.append(el("small", detail));
         return cell;
     };
-    $("#intentNote").textContent = "按编号与请求追踪对照。仅保存判断和耗时，不记录原话、搜索词或账号。";
-    table("#decisions", ["请求", "意图", "识别耗时", "联网", "预期回复", "实际结果", "复查"],
+    const change = (raw, applied) => raw && raw !== applied ?
+        label(raw) + " → " + label(applied) : label(applied);
+    $("#intentNote").textContent = "箭头表示模型建议经权限或策略调整后的结果。首条回执从收到消息开始计时。仅保存判断和耗时。";
+    table("#decisions", ["请求", "意图", "识别耗时", "联网", "回复方式", "投递结果", "复查"],
         rows.filter(select).map(t => {
             const d = t.decision;
             const flag = el("button", d.flagged ? "取消标记" : "标记误判");
@@ -189,9 +194,12 @@ function intents() {
             flag.onclick = () => sync({action: "flag_intent", id: t.id, flagged: !d.flagged});
             const detail = d.status === "ok" ? d.confidence + "% · " + label(d.status) : label(d.status);
             return [pair("#" + t.id + (t.channel === "group" ? " 群聊" : " 私聊"), stamp(t.created)),
-                pair(label(d.intent) + (d.followup ? " · 追问" : ""), label(d.emotion) + " · " + label(d.length)),
-                pair(d.elapsed + " ms", detail), pair(label(d.search), used(t) ? "已调用" : "未调用"),
-                label(d.reply), pair(label(d.outcome), statuses[t.status] || t.status), flag];
+                pair(change(d.proposed_intent, d.intent) + (d.combined ? " + 提醒" : ""),
+                    d.candidate ? label(d.target) : (d.followup ? "追问 · " : "") + label(d.emotion) + " · " + label(d.length)),
+                pair(d.elapsed + " ms", detail),
+                pair(change(d.proposed_search, d.search), used(t) ? "已调用" : "未调用"),
+                pair(change(d.proposed_reply, d.reply), label(d.reason || "-")),
+                pair(label(d.outcome), d.first_delivery >= 0 ? "首条 " + d.first_delivery + " ms" : statuses[t.status] || t.status), flag];
         }));
 }
 function traces() {

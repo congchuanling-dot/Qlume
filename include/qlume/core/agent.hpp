@@ -30,6 +30,7 @@ struct ToolContext {
     // 只在当前会话的同步工具循环内有效，禁止在异步工具中访问。
     ReminderTurn* reminders = nullptr;
     std::function<bool()> expired;
+    std::function<bool()> begin_effect;
     std::function<void(const std::string&, std::int64_t)> observe;
 };
 

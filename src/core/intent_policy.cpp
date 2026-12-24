@@ -67,8 +67,19 @@ bool public_search_query(const std::string& input) {
 
 bool apply_intent_policy(IntentPlan& p, const std::string& input, bool group,
                          bool candidate, bool allow_voice, bool plain_message) {
-    if (candidate && (!p.followup || p.confidence < 0.8)) return false;
-    bool veto = forbids_network(input) || p.search == SearchMode::kForbidden;
+    if (candidate && (!p.followup || p.target != "bot" || p.confidence < 0.8)) return false;
+    // 模型须同时定位故障描述、引文或已撤销的限制，以及独立的当前正向请求。
+    // 只剔除这一处资料，不允许一段豁免掩盖另一处禁令。
+    auto directive = input;
+    const auto at = input.find(p.network_subject);
+    if (!p.network_subject.empty() && at != std::string::npos && p.confidence >= 0.85 &&
+        !p.source.empty() && p.search == SearchMode::kRequired &&
+        forbids_network(p.network_subject)) {
+        auto outside = input;
+        outside.replace(at, p.network_subject.size(), " ");
+        if (outside.find(p.source) != std::string::npos) directive = std::move(outside);
+    }
+    bool veto = p.search == SearchMode::kForbidden || forbids_network(directive);
     if (p.search == SearchMode::kRequired && !public_search_query(p.query)) veto = true;
     p.variants.erase(std::remove_if(p.variants.begin(), p.variants.end(), [&](const auto& q) {
         return q == p.query || !public_search_query(q);
@@ -81,7 +92,15 @@ bool apply_intent_policy(IntentPlan& p, const std::string& input, bool group,
         (veto && (p.intent == "mcp" || p.intent == "resource"))) {
         p.intent = "ask";
     }
+    // 组合任务只允许独立的公开查询和本人本轮的提醒，二者分别执行。
+    if (veto || !plain_message || candidate || p.confidence < 0.85 ||
+        p.search != SearchMode::kRequired ||
+        (p.intent != "ask" && p.intent != "plan" && p.intent != "reminder"))
+        p.reminder_source.clear();
+    if (!p.reminder_source.empty() && p.intent == "reminder") p.intent = "ask";
+    if (p.intent == "draw" || p.intent == "mcp" || !plain_message) p.image_ref = 0;
     if (!allow_voice || p.intent == "mcp" || p.intent == "draw") p.reply = ReplyMode::kText;
+    if (!plain_message && p.reply == ReplyMode::kReplay) p.reply = ReplyMode::kVoice;
     if (p.intent == "reminder" || p.intent == "digest" || p.search == SearchMode::kRequired) {
         if (p.reply == ReplyMode::kRead || p.reply == ReplyMode::kReplay) p.reply = ReplyMode::kVoice;
     }
@@ -111,13 +130,19 @@ TurnPlan routed_turn(const IntentPlan& p, bool images, bool group) {
     TurnPlan t;
     t.small_talk = p.intent == "chat" && !p.memory && p.search != SearchMode::kRequired &&
                    p.search != SearchMode::kOptional;
-    t.route = images ? Route::kVision : t.small_talk ? Route::kFast : Route::kMain;
+    const bool simple = p.lightweight && p.intent == "ask" && p.search == SearchMode::kNone &&
+                        !p.memory && p.length != "detailed" && !p.followup;
+    t.route = images ? Route::kVision : (t.small_talk || simple) ? Route::kFast : Route::kMain;
     t.verify = p.search == SearchMode::kRequired;
     auto& g = t.guidance;
     g = group ? "群内会自动提及对方，不手写账号。先说重点。" : "像熟人聊天，直接接话。";
+    g += "先回应眼前这句话，少用套话，不重复用户整句话。普通闲聊一两句就停，"
+         "不机械追问、不强行称兄道弟，不把每次聊天都写成操作指南。";
     if (p.followup) g += "结合最近对话理解指代，只补充新信息。指代不清时问一句。";
-    if (p.emotion == "angry" || p.emotion == "sad" || p.emotion == "anxious")
+    if (p.emotion == "sad" || p.emotion == "anxious")
         g += "先回应对方的具体感受，别说教，避免模板式安慰。";
+    if (p.emotion == "angry") g += "先说清对方在意的具体问题，有错就改，别说教。";
+    if (p.emotion == "anxious") g += "给一个眼下能做的小步骤，不夸大风险。";
     if (p.emotion == "happy") g += "接住对方的好心情，语气轻松些。";
     if (p.length == "short") g += "一两句说清楚即可。";
     if (p.length == "detailed") g += "给出具体依据和必要步骤。";

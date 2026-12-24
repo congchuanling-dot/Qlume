@@ -277,9 +277,24 @@ inline constexpr char kAllowGuestVoice[] = "allow_guest_voice";
 inline constexpr char kTools[] = "tools";
 inline constexpr char kUrl[] = "url";
 inline constexpr char kEmbedding[] = "embedding";
+inline constexpr char kLocalEmbedding[] = "local_embedding";
+inline constexpr char kFastChat[] = "fast_chat";
 }  // namespace config_keys
 
 namespace intent_keys {
+inline constexpr char kTarget[] = "target";
+inline constexpr char kControl[] = "control";
+inline constexpr char kActive[] = "active";
+inline constexpr char kAwaiting[] = "awaiting";
+inline constexpr char kImageRef[] = "image_ref";
+inline constexpr char kRecentImages[] = "recent_images";
+inline constexpr char kNetworkSubject[] = "network_subject";
+inline constexpr char kReminderSource[] = "reminder_source";
+inline constexpr char kQuoted[] = "quoted";
+inline constexpr char kAudio[] = "audio";
+inline constexpr char kPreviousType[] = "previous_type";
+inline constexpr char kLightweight[] = "lightweight";
+
 inline constexpr char kTopic[] = "topic";
 inline constexpr char kVariants[] = "variants";
 inline constexpr char kSteps[] = "steps";

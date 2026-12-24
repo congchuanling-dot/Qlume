@@ -11,6 +11,10 @@ namespace qlume {
 
 class ToolRegistry;
 
+// 两次判断的原文可以长短不同，但必须指向本条输入的同一部分。
+bool confirms_reminder(const std::string& input, const std::string& clause,
+                       const std::string& source);
+
 // 每轮独立。模型负责理解自然语言，用户身份、作用域和时间校验只由程序决定。
 class ReminderTurn {
 public:

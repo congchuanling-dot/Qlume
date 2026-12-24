@@ -22,6 +22,7 @@ void test_intent() {
     assert(intervention(" 停止生成！") == Intervention::kStop);
     assert(intervention("如何停止生成？") == Intervention::kNone);
     assert(intervention("不对，我是说晚上") == Intervention::kReplace);
+    assert(intervention("重来,先看第二项") == Intervention::kReplace);
     assert(natural_followup("那第二个呢？"));
     assert(!natural_followup("今天吃饭了吗"));
     assert(plan_turn("你好", false, false, false).route == Route::kFast);
@@ -340,6 +341,15 @@ void test_persistence() {
         assert(memory.edit_fact(10, scope, id, "改成游泳"));
         assert(memory.retrieve(10, "水下运动", 1, scope, embed).front().id == id);
         assert(batch == 3);
+        const std::string query = "查成都天气，顺便半小时后提醒我喝水";
+        const std::string clause = "半小时后提醒我喝水";
+        assert(confirms_reminder(query, clause, query));
+        assert(confirms_reminder(query, clause, "顺便半小时后提醒我喝水"));
+        assert(confirms_reminder(query, clause, "提醒我喝水"));
+        assert(!confirms_reminder(query, clause, "查成都天气"));
+        assert(!confirms_reminder(query, clause, "明早提醒我喝水"));
+        assert(!confirms_reminder(query, clause, ""));
+        assert(!confirms_reminder(query, "虚构的子句", query));
         ReminderTurn turn(db, s, "五秒后喊我出发");
         auto created = turn.execute({{"action", "create"}, {"source", "五秒后喊我出发"},
                                     {"delay_seconds", 5}, {"task", "出发"}}, 100);

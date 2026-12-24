@@ -56,6 +56,13 @@ bool valid_text(const std::string& text) {
 
 }  // namespace
 
+bool confirms_reminder(const std::string& input, const std::string& clause,
+                       const std::string& source) {
+    if (trim_whitespace(clause).empty() || trim_whitespace(source).empty()) return false;
+    return input.find(clause) != std::string::npos && input.find(source) != std::string::npos &&
+           (source.find(clause) != std::string::npos || clause.find(source) != std::string::npos);
+}
+
 ReminderTurn::ReminderTurn(ActivityStore& store, Scope scope, std::string input)
     : store_(store), scope_(scope), input_(trim_whitespace(input)) {}
 
