@@ -101,6 +101,16 @@ IntentResult IntentRouter::classify(const IntentInput& input,
     if (!input.active.empty()) user[kActive] = truncate_utf8_tail(input.active, 800);
     const bool control = !input.active.empty();
     std::string system = control ? kControlPrompt : prompt_;
+    const bool quick = input.quick_chat && cfg_.fast_chat && !control && !input.candidate &&
+                       !input.media && !input.audio && !input.recent_images;
+    if (quick) {
+        const auto pos = system.find("不回答，不执行");
+        if (pos != std::string::npos) system.replace(pos, std::string("不回答，不执行").size(),
+                                                    "不执行任何操作");
+        system += "\n仅限高把握的纯闲聊 chat、无需资料、没有追问且文字短答时，可额外给 draft "
+                  "字段，直接写给朋友的一句自然中文回复。禁用链接、格式、工具和承诺。"
+                  "其余情况不要给 draft。";
+    }
     if (!control && input.candidate)
         system += "\n本轮群内未点名，必填 target。若紧接你的回答、继续要求解释或补充已问的细节，"
                   "选 target=bot 且 followup=true。转向第三人时选 other。禁止回显输入字段。";
@@ -142,6 +152,7 @@ IntentResult IntentRouter::classify(const IntentInput& input,
             const bool stopped = cancelled && cancelled();
             if (stopped || Clock::now() >= deadline) {
                 std::lock_guard<std::mutex> lock(mutex_);
+                observe_model({model_, steady_now_ms() - now});
                 late_.push_back(std::move(pending));
                 return {{}, stopped ? "cancelled" : "timeout"};
             }
@@ -150,8 +161,16 @@ IntentResult IntentRouter::classify(const IntentInput& input,
         }
         if (Clock::now() > deadline) return {{}, "timeout"};
         const auto raw = pending.get();
-        if (!raw) return {{}, "network"};
+        if (!raw) {
+            observe_model({model_, steady_now_ms() - now});
+            return {{}, "network"};
+        }
         const auto j = Json::parse(*raw, nullptr, false);
+        ModelSample sample{model_, steady_now_ms() - now};
+        parse_usage(sample, j);
+        sample.success = j.is_object() && j.contains(ai_keys::kChoices) &&
+                         !j[ai_keys::kChoices].empty();
+        observe_model(sample);
         if (!j.is_object() || !j.contains(ai_keys::kChoices) ||
             !j.at(ai_keys::kChoices).is_array() || j.at(ai_keys::kChoices).empty())
             return {{}, "invalid"};
@@ -160,6 +179,19 @@ IntentResult IntentRouter::classify(const IntentInput& input,
             json_field_str(choice, ai_keys::kFinishReason) != "stop") return {{}, "invalid"};
         const auto& message = choice.at(ai_keys::kMessage);
         auto content = json_field_str(message, ai_keys::kContent);
+        std::string draft;
+        if (quick) {
+            auto fields = Json::parse(content, nullptr, false);
+            if (fields.is_object() && fields.contains(kDraft)) {
+                draft = trim_whitespace(json_field_str(fields, kDraft));
+                fields.erase(kDraft);
+                content = fields.dump();
+                if (draft.size() > 180 || draft.find_first_of("\r\n[]@<>") != std::string::npos ||
+                    draft.find('\0') != std::string::npos || !public_search_query(draft) ||
+                    draft.find("提醒") != std::string::npos || draft.find("已设置") != std::string::npos)
+                    draft.clear();
+            }
+        }
         // 某些模型会照抄未点名标志。只能去掉与请求完全一致的布尔值，不能改变准入。
         if (input.candidate && !control) {
             auto echoed = Json::parse(content, nullptr, false);
@@ -175,7 +207,11 @@ IntentResult IntentRouter::classify(const IntentInput& input,
         if (parsed->image_ref == -1 && input.recent_images == 1) parsed->image_ref = 1;
         if (input.previous_type == "digest" && parsed->reply == ReplyMode::kReplay &&
             parsed->intent == "digest") parsed->intent = "ask";
-        return {*parsed, parsed->confidence < 0.65 ? "uncertain" : "ok"};
+        if (parsed->intent != "chat" || parsed->confidence < 0.93 || parsed->memory ||
+            parsed->search != SearchMode::kNone || parsed->reply != ReplyMode::kText ||
+            parsed->followup || parsed->length != "short" || parsed->image_ref ||
+            parsed->control != "continue" || !parsed->reminder_source.empty()) draft.clear();
+        return {*parsed, parsed->confidence < 0.65 ? "uncertain" : "ok", std::move(draft)};
     } catch (const Json::exception&) {
         return {{}, "invalid"};
     } catch (const std::exception&) {

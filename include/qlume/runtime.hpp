@@ -29,6 +29,10 @@ private:
                                          bool paused, bool plain, bool voice, TurnTrace& trace) const;
     std::string combined_reminder(const MergedMessage& msg, Scope scope, ToolContext ctx,
                                   const std::string& clause, TurnTrace& trace);
+    std::optional<std::string> local_request(const MergedMessage& msg, Scope scope,
+                                              const ToolContext& ctx, SenderRole role);
+    std::string scheduled_text(const Reminder& job, std::string& state);
+    bool join_group(const MergedMessage& msg, TurnTrace& trace);
     bool turn(MergedMessage msg, std::int64_t self, TurnTrace& trace);
     bool send(const MergedMessage& msg, ReplySegment part, TurnTrace& trace, bool first = true);
     ToolContext tool_context(Scope scope, SenderRole role, bool mcp,
@@ -36,7 +40,8 @@ private:
     TurnPlan prepare_plan(const MergedMessage& msg, ModelInput& input,
                           ChatIntent intent, bool has_history,
                           ToolContext& ctx, TurnTrace& trace, const IntentPlan* routed) const;
-    std::string digest(const MergedMessage& msg, const std::string& count, std::int64_t self);
+    std::string digest(const MergedMessage& msg, const std::string& count, std::int64_t self,
+                       const std::string& date = {});
 
     const AppConfig& cfg_;
     OnebotClient& client_;
@@ -52,6 +57,7 @@ private:
     StickerLibrary stickers_;
     std::vector<std::string> roots_;
     std::atomic<int> media_seq_{0};
+    std::atomic<std::int64_t> self_id_{0};
     RecentImages images_;
     RecentReplies replies_;
     std::mutex digest_mutex_;

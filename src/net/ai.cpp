@@ -9,12 +9,26 @@
 
 #include <nlohmann/json.hpp>
 
+#include "qlume/util/time_utils.hpp"
 #include "qlume/util/http_utils.hpp"
 #include "qlume/util/json_keys.hpp"
 #include "qlume/util/json_utils.hpp"
 #include "qlume/util/string_utils.hpp"
 
 namespace qlume {
+
+void parse_usage(ModelSample& sample, const nlohmann::json& response) {
+    using namespace ai_keys;
+    const auto usage = response.find(kUsage);
+    if (usage == response.end() || !usage->is_object()) return;
+    for (const auto key : {kInputTokens, kOutputTokens}) {
+        const auto it = usage->find(key);
+        if (it == usage->end() || !it->is_number_integer() || *it < 0 || *it > 100000000)
+            return;
+    }
+    sample.input = json_field_i64(*usage, kInputTokens);
+    sample.output = json_field_i64(*usage, kOutputTokens);
+}
 
 namespace {
 
@@ -24,6 +38,8 @@ constexpr int kMinTimeoutMs = 1000;
 
 // 单次 HTTP 请求结果
 struct HttpResult {
+    ModelSample usage;
+    bool ended = false;
     long status = 0;
     std::vector<ToolCall> calls;
     std::string body;
@@ -65,10 +81,13 @@ std::string format_status_error(long status, const std::string& body) {
 
 // 组装请求体 JSON（stream 为 true 时走 SSE 流式）
 std::string build_payload(const std::string& model, const std::vector<ChatMessage>& messages,
-                          bool stream, const std::vector<ToolSpec>& tools, bool disable_thinking) {
+                          bool stream, const std::vector<ToolSpec>& tools, bool disable_thinking,
+                          bool report = false) {
     nlohmann::json body;
     body[ai_keys::kModel] = model;
     if (stream) body[ai_keys::kStream] = true;
+    if (stream && report)
+        body[ai_keys::kStreamOptions] = {{ai_keys::kIncludeUsage, true}};
     if (disable_thinking) body[intent_keys::kThinking] = {{ai_keys::kType, "disabled"}};
     if (!tools.empty()) {
         nlohmann::json tool_arr = nlohmann::json::array();
@@ -245,12 +264,14 @@ bool consume_delta(const std::string& line, HttpResult& res, bool& finished,
     if (line.rfind("data:", 0) != 0) return true;
     const auto data = trim_whitespace(line.substr(5));
     if (data == "[DONE]") {
+        res.ended = true;
         finished = true;
         return true;
     }
     if (data.empty()) return true;
     try {
         const auto event = nlohmann::json::parse(data);
+        parse_usage(res.usage, event);
         const auto& choices = event.at(ai_keys::kChoices);
         if (choices.empty()) return true;
         const auto& choice = choices.at(0);
@@ -291,7 +312,7 @@ HttpResult post_stream_request(const std::string& url, const std::string& api_ke
                                const std::string& payload, int timeout_ms,
                                const std::atomic<bool>& cancel_flag,
                                const std::function<void(const std::string&)>& on_delta,
-                               const std::function<bool()>& expired) {
+                               const std::function<bool()>& expired, bool report) {
     HttpResult res;
     if (cancel_flag.load()) {
         res.cancelled = true;
@@ -374,7 +395,7 @@ HttpResult post_stream_request(const std::string& url, const std::string& api_ke
     bool finished = false;
     std::string buffer;
     char buf[4096];
-    while (!finished) {
+    while (!res.ended && (!finished || (report && res.usage.input < 0))) {
         if (cancel_flag.load() || (expired && expired())) {
             res.cancelled = true;
             return res;
@@ -469,14 +490,21 @@ std::optional<std::string> AiClient::chat(const std::vector<ChatMessage>& messag
             set_error(error, "已取消");
             return std::nullopt;
         }
+        const auto begin = steady_now_ms();
         const HttpResult res = post_json_request(url, api_key_, payload, timeout_ms_, cancelled_);
+        ModelSample sample{model_, steady_now_ms() - begin};
+        const auto parsed = nlohmann::json::parse(res.body, nullptr, false);
+        parse_usage(sample, parsed);
+        sample.success = res.status >= 200 && res.status < 300 && parsed.is_object() &&
+                         parsed.contains(ai_keys::kChoices) && !parsed[ai_keys::kChoices].empty();
+        observe_model(sample);
         if (res.cancelled || cancelled_.load()) {
             set_error(error, "已取消");
             return std::nullopt;
         }
         if (res.status >= 200 && res.status < 300) {
             try {
-                const auto j = nlohmann::json::parse(res.body);
+                const auto& j = parsed;
                 const std::string api_err = extract_api_error(j);
                 if (!api_err.empty()) {
                     last_error = "接口返回错误: " + api_err;
@@ -515,14 +543,21 @@ std::optional<ChatMessage> AiClient::chat_with_tools(
             set_error(error, "已取消");
             return std::nullopt;
         }
+        const auto begin = steady_now_ms();
         const HttpResult res = post_json_request(url, api_key_, payload, timeout_ms_, cancelled_);
+        ModelSample sample{model_, steady_now_ms() - begin};
+        const auto parsed = nlohmann::json::parse(res.body, nullptr, false);
+        parse_usage(sample, parsed);
+        sample.success = res.status >= 200 && res.status < 300 && parsed.is_object() &&
+                         parsed.contains(ai_keys::kChoices) && !parsed[ai_keys::kChoices].empty();
+        observe_model(sample);
         if (res.cancelled || cancelled_.load()) {
             set_error(error, "已取消");
             return std::nullopt;
         }
         if (res.status >= 200 && res.status < 300) {
             try {
-                const auto j = nlohmann::json::parse(res.body);
+                const auto& j = parsed;
                 const std::string api_err = extract_api_error(j);
                 if (!api_err.empty()) {
                     last_error = "接口返回错误: " + api_err;
@@ -585,7 +620,7 @@ std::optional<ChatMessage> AiClient::stream_completion(
     const std::function<void(const std::string&)>& on_delta, std::string* error,
     const std::function<bool()>& expired) const {
     set_error(error, "");
-    const std::string payload = build_payload(model_, messages, true, tools, disable_thinking_);
+    const std::string payload = build_payload(model_, messages, true, tools, disable_thinking_, report_usage_);
     const std::string url = api_base_ + "/chat/completions";
     const int attempts = 1 + max_retries_;
     std::string last_error;
@@ -594,8 +629,14 @@ std::optional<ChatMessage> AiClient::stream_completion(
             set_error(error, "已取消");
             return std::nullopt;
         }
-        const HttpResult res =
-            post_stream_request(url, api_key_, payload, timeout_ms_, cancelled_, on_delta, expired);
+        const auto begin = steady_now_ms();
+        auto res = post_stream_request(url, api_key_, payload, timeout_ms_, cancelled_,
+                                       on_delta, expired, report_usage_);
+        res.usage.name = model_;
+        res.usage.elapsed = steady_now_ms() - begin;
+        res.usage.success = !res.cancelled && res.status >= 200 && res.status < 300 &&
+                            res.error.empty() && (!res.body.empty() || !res.calls.empty());
+        observe_model(res.usage);
         if (res.cancelled || cancelled_.load()) {
             set_error(error, "已取消");
             return std::nullopt;

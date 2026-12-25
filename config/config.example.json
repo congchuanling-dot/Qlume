@@ -39,7 +39,16 @@
   "stickers_dir": "data/stickers",
   "local_image_dirs": ["data/images"],
   "max_image_bytes": 4194304,
-  "groups": {},
+  "report_usage": false,
+  "prices_per_million_cny": {},
+  "groups": {
+    "12345": {
+      "chat_alias": "",
+      "chat_topics": [],
+      "chat_cooldown_seconds": 600,
+      "chat_daily_limit": 5
+    }
+  },
   "extract": {
     "enabled": true,
     "python_bin": "python",

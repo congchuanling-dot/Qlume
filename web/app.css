@@ -1,4 +1,15 @@
 * { box-sizing: border-box }
+#editor form { flex-wrap: wrap }
+textarea { flex: 1 0 100%; font: inherit; color: inherit; padding: 12px; border-radius: 10px; border: 1px solid #bdcac5 }
+#factList, #usage { margin-top: 18px }
+.actions { display: flex; gap: 6px }
+#modelsView strong { font-size: clamp(18px,2vw,30px); overflow-wrap: anywhere }
+@media(min-width: 841px) and (max-width: 1120px) {
+    header .bar { gap: 20px }
+    header nav { gap: 14px; overflow-x: auto }
+    header nav a { flex: none }
+}
+
 :root { color-scheme: light; --ink: #18332f; --muted: #627670; --green: #146855; --line: #e3eae6; --lime: #c5f282 }
 body { margin: 0; font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--ink); background: #f4f6f3; font-variant-numeric: tabular-nums }
 .wrap { width: min(1184px, 92%); margin: auto }

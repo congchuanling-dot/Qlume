@@ -56,6 +56,7 @@ struct IncomingMessage {
     std::vector<MessageSegment> segments;  // 原始消息段
     bool mentioned = false;        // 是否 @ 了机器人
     bool awaiting_details = false;
+    bool unsolicited = false;
     bool intent_candidate = false;  // 同群同人的未点名续问，待 Worker 语义确认
     bool reply_to_bot = false;     // 是否回复了机器人的消息
 };

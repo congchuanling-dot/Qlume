@@ -454,10 +454,10 @@ std::vector<GroupMessage> OnebotClient::fetch_group_messages(std::int64_t group_
     if (!resp) return out;
     const auto data = parse_action_data(*resp);
     if (!data || !data->is_object()) return out;
-    if (request_ok != nullptr) *request_ok = true;
     try {
         const auto it = data->find(onebot_keys::kMessages);
         if (it == data->end() || !it->is_array()) return out;
+        if (request_ok != nullptr) *request_ok = true;
         for (const auto& item : *it) {
             if (!item.is_object()) continue;
             if (auto parsed = parse_group_message(item.dump())) {

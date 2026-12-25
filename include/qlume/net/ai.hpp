@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qlume/core/activity.hpp"
+
 #include <atomic>
 #include <functional>
 #include <optional>
@@ -58,6 +60,8 @@ struct ChatMessage {
 
 // 调用 OpenAI 兼容 Chat Completions 接口的客户端
 // 统一处理超时、瞬态错误重试、取消中断，并通过 error 输出失败原因
+void parse_usage(ModelSample& sample, const nlohmann::json& response);
+
 class AiClient {
 public:
     AiClient(std::string api_base, std::string api_key, std::string model,
@@ -86,6 +90,7 @@ public:
         std::string* error = nullptr) const;
 
     // 请求退出时中断在途请求（读循环检查该标志）
+    void request_usage(bool enabled) { report_usage_ = enabled; }
     void cancel();
     void reset_cancel();
     bool cancelled() const;
@@ -96,6 +101,7 @@ private:
     std::string model_;
     int timeout_ms_;
     int max_retries_;
+    bool report_usage_ = false;
     bool disable_thinking_;
     std::atomic<bool> cancelled_{false};
 };

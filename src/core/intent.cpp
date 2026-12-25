@@ -33,6 +33,15 @@ std::string normalize(const std::string& text) {
 
 }  // namespace
 
+bool simple_greeting(const std::string& text) {
+    if (text.size() > 48) return false;
+    const auto s = normalize(text);
+    for (auto word : {"你好", "你好呀", "嗨", "早安", "在吗", "在嘛", "晚安", "早上好",
+                      "谢谢", "谢啦", "晚上好", "下午好", "哈喽", "hi", "hello"})
+        if (s == word) return true;
+    return false;
+}
+
 Intervention intervention(const std::string& text) {
     const auto s = normalize(text);
     for (const auto word : {"停", "停止", "别回了", "不用回了", "先停一下", "别说了",

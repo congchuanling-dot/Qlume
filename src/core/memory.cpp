@@ -121,6 +121,7 @@ std::optional<Consolidation> consolidate(AiClient& ai,
         "（用户身份、偏好、重要事实、事件、关系等）。严格只输出 JSON，不要任何解释：\n"
         "{\"add\":[{\"category\":\"\",\"content\":\"\",\"keywords\":[\"\"],\"importance\":0.5}],"
         "\"update\":[{\"id\":0,\"content\":\"\"}],\"delete\":[0]}\n"
+        "临时安排与短期状态不要作为长期事实。"
         "add 存全新信息；update 用 id 修正已有记忆；delete 放过时/矛盾的 id；寒暄忽略。"});
     msgs.push_back({Role::kUser,
         "已有记忆(id: 内容)：\n" + existing + "\n新对话：\n" + turns_text});
@@ -212,6 +213,9 @@ bool MemoryManager::open_db() {
     if (!exec_sql("PRAGMA journal_mode=WAL;") ||
         !exec_sql("PRAGMA synchronous=NORMAL;") ||
         !exec_sql("PRAGMA busy_timeout=5000;") ||
+        !exec_sql("CREATE TABLE IF NOT EXISTS memory_revision("
+                  "id INTEGER PRIMARY KEY, version INTEGER NOT NULL);") ||
+        !exec_sql("INSERT OR IGNORE INTO memory_revision VALUES(1,0);") ||
         !exec_sql("CREATE TABLE IF NOT EXISTS memory_sessions ("
                   "  scope_key TEXT PRIMARY KEY,"
                   "  summary   TEXT NOT NULL DEFAULT ''"
@@ -252,6 +256,7 @@ void MemoryManager::transaction(const std::function<void()>& action) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!exec_sql("BEGIN IMMEDIATE")) throw std::runtime_error(sqlite3_errmsg(db_));
     try {
+        refresh_facts();
         action();
         if (!exec_sql("COMMIT")) throw std::runtime_error(sqlite3_errmsg(db_));
     } catch (...) {
@@ -421,7 +426,9 @@ std::vector<MemoryFact> MemoryManager::retrieve(std::int64_t user_id, const std:
                                                 int top_k, const std::string& scope,
                                                 const Embed& embed) {
     const std::string key = fact_map_key(user_id, normalize_scope(scope));
+    refresh_facts();
     const auto semantic = encode_query(key, query, embed);
+    refresh_facts();
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = facts_.find(key);
     if (it == facts_.end()) return {};
@@ -706,6 +713,64 @@ void MemoryManager::import_legacy_json() {
     }
 }
 
+void MemoryManager::refresh_facts() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT version FROM memory_revision WHERE id=1",
+                           -1, &stmt, nullptr) != SQLITE_OK)
+        throw std::runtime_error(sqlite3_errmsg(db_));
+    const auto version = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+    sqlite3_finalize(stmt);
+    if (version < 0) throw std::runtime_error("无法读取记忆版本");
+    if (revision_ == version) return;
+    read_facts();
+    revision_ = version;
+}
+
+void MemoryManager::read_facts() {
+    facts_.clear();
+    vectors_.clear();
+    dense_.clear();
+    // 读取长期记忆
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                               "SELECT id, user_id, scope, category, content, keywords_json, "
+                               "importance, hit_count, created_at, updated_at, last_accessed_at "
+                               "FROM memory_facts ORDER BY id ASC;",
+                               -1, &stmt, nullptr) == SQLITE_OK) {
+            int rc;
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+                MemoryFact fact;
+                fact.id = sqlite3_column_int64(stmt, 0);
+                const std::int64_t uid = sqlite3_column_int64(stmt, 1);
+                const std::string scope = normalize_scope(column_text(stmt, 2));
+                fact.category = column_text(stmt, 3);
+                fact.content = column_text(stmt, 4);
+                try {
+                    const auto kw = nlohmann::json::parse(column_text(stmt, 5));
+                    if (kw.is_array()) {
+                        for (const auto& item : kw) {
+                            if (item.is_string()) fact.keywords.push_back(item.get<std::string>());
+                        }
+                    }
+                } catch (const nlohmann::json::exception&) {
+                }
+                fact.importance = sqlite3_column_double(stmt, 6);
+                fact.hit_count = sqlite3_column_int(stmt, 7);
+                fact.created_at = sqlite3_column_int64(stmt, 8);
+                fact.updated_at = sqlite3_column_int64(stmt, 9);
+                fact.last_accessed_at = sqlite3_column_int64(stmt, 10);
+                next_fact_id_ = std::max(next_fact_id_, fact.id + 1);
+                facts_[fact_map_key(uid, scope)].push_back(std::move(fact));
+            }
+            sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db_));
+        } else throw std::runtime_error(sqlite3_errmsg(db_));
+    }
+
+}
+
 void MemoryManager::load() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sessions_.clear();
@@ -751,41 +816,8 @@ void MemoryManager::load() {
         }
     }
 
-    // 读取长期记忆
-    {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db_,
-                               "SELECT id, user_id, scope, category, content, keywords_json, "
-                               "importance, hit_count, created_at, updated_at, last_accessed_at "
-                               "FROM memory_facts ORDER BY id ASC;",
-                               -1, &stmt, nullptr) == SQLITE_OK) {
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
-                MemoryFact fact;
-                fact.id = sqlite3_column_int64(stmt, 0);
-                const std::int64_t uid = sqlite3_column_int64(stmt, 1);
-                const std::string scope = normalize_scope(column_text(stmt, 2));
-                fact.category = column_text(stmt, 3);
-                fact.content = column_text(stmt, 4);
-                try {
-                    const auto kw = nlohmann::json::parse(column_text(stmt, 5));
-                    if (kw.is_array()) {
-                        for (const auto& item : kw) {
-                            if (item.is_string()) fact.keywords.push_back(item.get<std::string>());
-                        }
-                    }
-                } catch (const nlohmann::json::exception&) {
-                }
-                fact.importance = sqlite3_column_double(stmt, 6);
-                fact.hit_count = sqlite3_column_int(stmt, 7);
-                fact.created_at = sqlite3_column_int64(stmt, 8);
-                fact.updated_at = sqlite3_column_int64(stmt, 9);
-                fact.last_accessed_at = sqlite3_column_int64(stmt, 10);
-                next_fact_id_ = std::max(next_fact_id_, fact.id + 1);
-                facts_[fact_map_key(uid, scope)].push_back(std::move(fact));
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
+    revision_ = -1;
+    refresh_facts();
 
     // SQLite 里还没有任何数据时，兼容导入旧版 JSON 文件
     if (sessions_.empty() && facts_.empty()) {
@@ -917,6 +949,7 @@ bool MemoryManager::consolidate_evictions(
     const auto new_summary = summarize(ai, summary(key), turns_text);
     if (!new_summary || new_summary->empty()) return false;
     const auto scope = fact_scope(key);
+    refresh_facts();
     const auto result = consolidate(ai, snapshot(user_id, scope), turns_text);
     if (!result) return false;
     transaction([&] {

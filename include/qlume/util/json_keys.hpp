@@ -50,6 +50,11 @@ inline constexpr char kOutFormat[] = "out_format";
 
 // 大模型 OpenAI 兼容接口字段
 namespace ai_keys {
+inline constexpr char kUsage[] = "usage";
+inline constexpr char kInputTokens[] = "prompt_tokens";
+inline constexpr char kOutputTokens[] = "completion_tokens";
+inline constexpr char kStreamOptions[] = "stream_options";
+inline constexpr char kIncludeUsage[] = "include_usage";
 inline constexpr char kFinishReason[] = "finish_reason";
 inline constexpr char kIndex[] = "index";
 inline constexpr char kModel[] = "model";
@@ -164,6 +169,11 @@ inline constexpr char kDelete[] = "delete";
 
 // 配置（config.json）字段
 namespace config_keys {
+inline constexpr char kChatTopics[] = "chat_topics";
+inline constexpr char kChatAlias[] = "chat_alias";
+inline constexpr char kChatCooldown[] = "chat_cooldown_seconds";
+inline constexpr char kChatLimit[] = "chat_daily_limit";
+inline constexpr char kReportUsage[] = "report_usage";
 inline constexpr char kOnebot[] = "onebot";
 inline constexpr char kWsUrl[] = "ws_url";
 inline constexpr char kAccessToken[] = "access_token";
@@ -282,6 +292,7 @@ inline constexpr char kFastChat[] = "fast_chat";
 }  // namespace config_keys
 
 namespace intent_keys {
+inline constexpr char kDraft[] = "draft";
 inline constexpr char kTarget[] = "target";
 inline constexpr char kControl[] = "control";
 inline constexpr char kActive[] = "active";
@@ -331,6 +342,7 @@ inline constexpr char kText[] = "text";
 }  // namespace voice_keys
 
 namespace reminder_keys {
+inline constexpr char kRepeat[] = "repeat";
 inline constexpr char kAction[] = "action";
 inline constexpr char kSource[] = "source";
 inline constexpr char kSeconds[] = "delay_seconds";

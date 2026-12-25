@@ -14,7 +14,8 @@
       <a class="brand" href="#overview"><img src="/mark.svg" width="36" height="36" alt="">Qlume</a>
       <nav aria-label="管理菜单">
         <a href="#overview">运行概览</a><a href="#traces">请求追踪</a>
-        <a href="#intents">意图追踪</a><a href="#work">定时提醒</a><a href="#control">服务管理</a>
+        <a href="#intents">意图追踪</a><a href="#work">定时提醒</a><a href="#facts">记忆管理</a>
+        <a href="#modelsView">费用与评测</a><a href="#control">服务管理</a>
       </nav>
       <span id="health" class="badge">正在连接</span>
     </div>
@@ -73,6 +74,31 @@
         <div class="scroll" id="tasks"></div>
       </article>
     </section>
+    <section id="facts" hidden>
+      <article>
+        <div class="caption"><h2>长期记忆</h2><div class="sync">
+          <button id="prevFacts">上一页</button><span id="pageNum"></span><button id="nextFacts">下一页</button>
+        </div></div>
+        <p>修改后会锁定为人工记忆。删除仅影响这条事实，历史对话与摘要仍保留。</p>
+        <div id="factList" class="scroll"></div>
+      </article>
+    </section>
+    <section id="modelsView" hidden>
+      <div id="costStats" class="metrics"></div>
+      <article>
+        <div class="caption"><h2>模型用量</h2><span>最近 30 天 · 按本机日期</span></div>
+        <p>仅统计已接入计量的对话和意图请求。费用按当前配置单价与已返回的 Token 估算，缺失不计。</p>
+        <div id="usage" class="scroll"></div>
+      </article>
+      <article>
+        <div class="caption"><h2>路由表现</h2><span>最近 200 轮 · 毫秒</span></div>
+        <div id="performance" class="scroll"></div>
+      </article>
+      <article>
+        <div class="caption"><h2>意图模型评测</h2><span id="evaluated"></span></div>
+        <div id="evaluation" class="scroll"></div>
+      </article>
+    </section>
     <section id="control" hidden>
       <div class="columns">
         <article><h2>服务开关</h2>
@@ -86,6 +112,11 @@
     </section>
     <footer><span id="storage"></span><span>本机管理 · 每 5 秒更新</span></footer>
   </main>
+  <dialog id="editor"><h2>编辑记忆</h2><p id="scope"></p>
+    <form method="dialog"><textarea id="content" aria-label="记忆内容" rows="5" required></textarea>
+      <button formnovalidate value="cancel">返回</button><button value="save">保存</button>
+    </form>
+  </dialog>
   <dialog><h2 id="confirm-title">确认操作</h2><p id="confirm-text"></p>
     <form method="dialog"><button value="cancel">返回</button><button class="danger" value="yes">确认</button></form>
   </dialog>

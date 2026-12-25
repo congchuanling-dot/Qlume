@@ -27,6 +27,7 @@
 #include "qlume/runtime.hpp"
 #include "qlume/tools/web_search_tool.hpp"
 #include "qlume/net/intent_router.hpp"
+#include "qlume/util/string_utils.hpp"
 #include "qlume/util/time_utils.hpp"
 
 // Ctrl+C 优雅退出：控制台信号处理只置标志，由主线程完成收尾
@@ -217,6 +218,7 @@ int main(int argc, char* argv[]) try {
                     if (!memory.flush_pending(memory_ai, key)) {
                         std::cerr << "[memory] 暂未完成，下轮重试\n";
                     }
+                    activity.flush_usage();
                 }
             } catch (const std::exception& error) {
                 std::cerr << "[memory] " << error.what() << '\n';
@@ -231,7 +233,7 @@ int main(int argc, char* argv[]) try {
     std::deque<std::int64_t> backfill_queue;
     bool backfill_stop = false;
     auto run_group_backfill = [&](std::int64_t group_id) {
-        bool any_request_ok = false;
+        bool complete = true;
         try {
             int fetched = 0;
             std::int64_t anchor = 0;
@@ -242,23 +244,27 @@ int main(int argc, char* argv[]) try {
                 bool request_ok = false;
                 const auto batch =
                     client.fetch_group_messages(group_id, request_count, anchor, true, &request_ok);
-                if (!request_ok) break;
-                any_request_ok = true;
+                if (!request_ok) {
+                    complete = false;
+                    break;
+                }
                 if (batch.empty()) break;
 
-                int inserted = 0;
+                int visited = 0;
                 const qlume::GroupMessage* oldest = nullptr;
                 for (const auto& m : batch) {
+                    if (m.group_id != group_id || m.message_id == anchor) continue;
+                    ++visited;
                     if (qlume::resolve_sender_role(*cfg, qlume::MessageType::kGroup,
-                                                   group_id, m.user_id) != qlume::SenderRole::kBlocked &&
-                        store.append(m)) ++inserted;
+                                                   group_id, m.user_id) != qlume::SenderRole::kBlocked)
+                        store.append(m);
                     if (oldest == nullptr || m.time < oldest->time ||
                         (m.time == oldest->time && m.message_seq < oldest->message_seq)) {
                         oldest = &m;
                     }
                 }
-                fetched += inserted;
-                if (inserted == 0 || static_cast<int>(batch.size()) < request_count ||
+                fetched += visited;
+                if (visited == 0 || static_cast<int>(batch.size()) < request_count ||
                     oldest == nullptr) {
                     break;
                 }
@@ -267,9 +273,9 @@ int main(int argc, char* argv[]) try {
             }
         } catch (const std::exception& error) {
             std::cerr << "[backfill] " << error.what() << '\n';
-            any_request_ok = false;
+            complete = false;
         }
-        backfill_tracker.finish(group_id, any_request_ok);
+        backfill_tracker.finish(group_id, complete);
     };
     std::thread backfill_thread([&] {
         while (true) {
@@ -315,7 +321,7 @@ int main(int argc, char* argv[]) try {
         }
     });
 
-    client.set_message_callback([&](const std::string& json_text) {
+    auto handle_event = [&](const std::string& json_text) {
         // 撤回通知：从群消息库删除对应消息
         if (auto recall = qlume::parse_recall_event(json_text)) {
             bot.recall(*recall);
@@ -336,12 +342,35 @@ int main(int argc, char* argv[]) try {
         const qlume::SenderRole role = qlume::resolve_sender_role(
             *cfg, msg->type, msg->peer_id, msg->sender_id);
         if (role == qlume::SenderRole::kBlocked) return;
+        const bool group = msg->type == qlume::MessageType::kGroup;
+        if (!activity.accept_event({msg->sender_id, group ? msg->peer_id : 0},
+                                   msg->message_id, qlume::now_epoch_seconds())) return;
         // 所有群消息先入库（含未 @ 机器人的消息），供上下文与前后发言查询
         if (msg->type == qlume::MessageType::kGroup) {
             const auto record = qlume::to_group_message(*msg);
             if (record.group_id > 0 && record.message_id != 0) store.append(record);
             auto* candidate = cfg->intent_router.enabled ? &msg->intent_candidate : nullptr;
             if (bot.is_followup(*msg, candidate, &msg->awaiting_details)) msg->reply_to_bot = true;
+            const auto settings = cfg->groups.find(msg->peer_id);
+            if (settings != cfg->groups.end() && !qlume::BotEngine::should_reply(*msg) &&
+                msg->sender_id != msg->self_id && msg->message_id && !msg->text.empty() &&
+                msg->text.size() <= 360 && !msg->quoted_message_id &&
+                std::all_of(msg->segments.begin(), msg->segments.end(), [](const auto& part) {
+                    return part.type == qlume::SegmentType::kText;
+                })) {
+                const auto& prefs = settings->second;
+                const bool called = !prefs.chat_alias.empty() &&
+                                    msg->text.rfind(prefs.chat_alias, 0) == 0;
+                const bool question = qlume::ends_with(msg->text, "？") ||
+                                      qlume::ends_with(msg->text, "?");
+                if (called || (question && std::any_of(prefs.chat_topics.begin(),
+                        prefs.chat_topics.end(), [&](const auto& topic) {
+                            return msg->text.find(topic) != std::string::npos;
+                        }))) {
+                    msg->reply_to_bot = true;
+                    msg->unsolicited = true;
+                }
+            }
             // 群聊防机器人互刷：只拦截会触发回复的消息
             if (cfg->loop_guard_enabled && qlume::BotEngine::should_reply(*msg) &&
                 qlume::intervention(msg->text) != qlume::Intervention::kStop) {
@@ -356,6 +385,40 @@ int main(int argc, char* argv[]) try {
             }
         }
         bot.on_message(*msg);
+    };
+
+    // 接收线程只拆回执和入队。单消费者保持撤回、历史写入和触发顺序。
+    std::mutex inbox_mutex;
+    std::condition_variable inbox_cv;
+    std::deque<std::string> inbox;
+    std::size_t queued_bytes = 0;
+    bool closing = false;
+    std::thread events([&] {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(inbox_mutex);
+            inbox_cv.wait(lock, [&] { return closing || !inbox.empty(); });
+            if (inbox.empty()) break;
+            auto frame = std::move(inbox.front());
+            queued_bytes -= frame.size();
+            inbox.pop_front();
+            lock.unlock();
+            try {
+                handle_event(frame);
+            } catch (const std::exception& error) {
+                std::cerr << "[event] " << error.what() << '\n';
+            }
+        }
+    });
+    client.set_message_callback([&](const std::string& frame) {
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        if (closing) return;
+        if (inbox.size() >= 4096 || queued_bytes + frame.size() > 32 * 1024 * 1024) {
+            std::cerr << "[event] 接收队列已满，丢弃新事件\n";
+            return;
+        }
+        inbox.push_back(frame);
+        queued_bytes += frame.size();
+        inbox_cv.notify_one();
     });
 
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
@@ -377,6 +440,12 @@ int main(int argc, char* argv[]) try {
     }
     if (stop_event) CloseHandle(stop_event);
     schedule_stop = true;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        closing = true;
+    }
+    inbox_cv.notify_one();
+    events.join();
 
     // 先停止接收新消息并等待在途任务；给 AI 请求留出自然结束的宽限期，超时后取消
     const int shutdown_wait = (std::max)(1000, cfg->shutdown_wait_ms);

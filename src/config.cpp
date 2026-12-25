@@ -63,6 +63,7 @@ std::optional<AppConfig> load_config(const std::string& path) {
         cfg.allowed_groups = read_i64_array(j, config_keys::kAllowedGroups);
         cfg.allowed_users = read_i64_array(j, config_keys::kAllowedUsers);
         cfg.ignored_users = read_i64_array(j, config_keys::kIgnoredUsers);
+        cfg.report_usage = j.value(config_keys::kReportUsage, false);
         cfg.debounce_ms = j.value(config_keys::kDebounceMs, 1000);
         cfg.debounce_max_ms = j.value(config_keys::kDebounceMaxMs, 4000);
         cfg.split_chars = j.value(config_keys::kSplitChars, 1800);
@@ -225,6 +226,14 @@ std::optional<AppConfig> load_config(const std::string& path) {
                 gc.context_limit = g.value(config_keys::kContextLimit, 0);
                 gc.context_max_chars = g.value(config_keys::kContextMaxChars, 0);
                 gc.persona_path = g.value(config_keys::kPersonaPath, std::string{});
+                gc.chat_topics = g.value(config_keys::kChatTopics, std::vector<std::string>{});
+                gc.chat_alias = g.value(config_keys::kChatAlias, std::string{});
+                gc.cooldown = g.value(config_keys::kChatCooldown, 600);
+                gc.daily_limit = g.value(config_keys::kChatLimit, 5);
+                if (gc.cooldown < 60 || gc.daily_limit < 1 || gc.daily_limit > 100 ||
+                    gc.chat_topics.size() > 32 || gc.chat_alias.size() > 48) return {};
+                for (const auto& topic : gc.chat_topics)
+                    if (topic.empty() || topic.size() > 80) return {};
                 cfg.groups[gid] = std::move(gc);
             }
         }

@@ -103,6 +103,9 @@ private:
         std::string summary;
     };
 
+    std::int64_t revision_ = -1;
+    void refresh_facts();
+    void read_facts();
     bool open_db();
     void transaction(const std::function<void()>& action);
     bool exec_sql(const char* sql);

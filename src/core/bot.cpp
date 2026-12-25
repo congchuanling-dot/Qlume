@@ -211,6 +211,7 @@ void BotEngine::set_merge_callback(MergeCallback cb) {
 
 std::chrono::steady_clock::time_point BotEngine::deadline_of(
     const PendingEntry& entry) const {
+    if (entry.info.unsolicited) return entry.last_at + std::chrono::seconds(4);
     if (entry.mention_only) return entry.started_at + kMentionWait;
     if (entry.has_deadline_override) return entry.override_deadline;
     if (entry.ready_now) return entry.last_at;   // 刚补充完整，立即到期
@@ -219,7 +220,17 @@ std::chrono::steady_clock::time_point BotEngine::deadline_of(
         const auto by_cap = entry.started_at + std::chrono::milliseconds(incomplete_max_wait_ms_);
         return std::min(by_silence, by_cap);
     }
-    const auto by_silence = entry.last_at + std::chrono::milliseconds(debounce_ms_);
+    const auto& info = entry.info;
+    const bool plain = !info.quoted_message_id && info.image_urls.empty() && info.media.empty() &&
+                       info.forward_ids.empty() && !info.intent_candidate;
+    int delay = debounce_ms_;
+    if (plain && info.text.size() <= 120) {
+        if (simple_greeting(info.text)) delay = std::min(delay, 250);
+        else if (ends_with(info.text, "？") || ends_with(info.text, "?") ||
+                 ends_with(info.text, "。") || ends_with(info.text, "！"))
+            delay = std::min(delay, 380);
+    }
+    const auto by_silence = entry.last_at + std::chrono::milliseconds(delay);
     const auto by_cap = entry.started_at + std::chrono::milliseconds(debounce_max_ms_);
     return std::min(by_silence, by_cap);
 }
@@ -331,7 +342,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     }
     if (addressed_elsewhere) return;
     const auto action = intervention(msg.text);
-    if (trigger && (action == Intervention::kStop ||
+    if (trigger && !msg.unsolicited && (action == Intervention::kStop ||
                     (!control_ && action == Intervention::kReplace))) {
         pending_.erase(key);
         answered_.erase(key);
@@ -343,6 +354,15 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     // 1) 如果该会话中已有这个人的待处理条目，则并入作为补充发言。
     //    这样 @ 之后同一人继续发消息（不 @ 也算）可以续接同一轮提问。
     auto pit = pending_.find(key);
+    if (msg.unsolicited && (pit != pending_.end() || busy_.count(key))) return;
+    if (pit != pending_.end() && pit->second.entries.back().info.unsolicited && !trigger) {
+        pending_.erase(pit);
+        return;
+    }
+    if (pit != pending_.end() && pit->second.entries.back().info.unsolicited && trigger) {
+        pending_.erase(pit);
+        pit = pending_.end();
+    }
     if (pit != pending_.end()) {
         auto* target = &pit->second.entries.back();
         if (target->info.sender_id == msg.sender_id) {
@@ -395,6 +415,7 @@ void BotEngine::on_message(const IncomingMessage& msg) {
     PendingEntry entry;
     collect_ids(entry.info, msg);
     entry.info.awaiting_details = msg.awaiting_details;
+    entry.info.unsolicited = msg.unsolicited;
     entry.info.intent_candidate = msg.intent_candidate;
     entry.info.sender_id = msg.sender_id;
     entry.info.sender_name = msg.sender_name;

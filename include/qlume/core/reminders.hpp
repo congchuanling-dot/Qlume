@@ -11,6 +11,12 @@ namespace qlume {
 
 class ToolRegistry;
 
+// 明确的日历表达由本机解析。不能推断的条件不交给普通创建路径。
+std::optional<Reminder> calendar_request(const std::string& input, std::int64_t now);
+std::int64_t next_occurrence(const Reminder& job, std::int64_t now);
+std::string describe_rule(const JobRule& rule);
+std::optional<Reminder> care_event(const std::string& text, std::int64_t now);
+
 // 两次判断的原文可以长短不同，但必须指向本条输入的同一部分。
 bool confirms_reminder(const std::string& input, const std::string& clause,
                        const std::string& source);

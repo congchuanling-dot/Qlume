@@ -50,6 +50,7 @@ struct FollowupMessage {
 
 // 一次触发（@ 机器人 / 回复机器人 / 私聊）及其后续补充消息
 struct TriggerInfo {
+    bool unsolicited = false;
     bool intent_candidate = false;
     bool awaiting_details = false;
     std::vector<std::int64_t> message_ids;

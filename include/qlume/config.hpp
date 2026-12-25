@@ -100,6 +100,9 @@ struct BiliscopeConfig {
 
 // 单群覆盖配置（未配置项回退全局值）
 struct GroupConfig {
+    std::vector<std::string> chat_topics;
+    std::string chat_alias;
+    int cooldown = 600, daily_limit = 5;
     bool context_enabled = true;
     int context_limit = 0;        // 0 表示使用全局 group_context_limit
     int context_max_chars = 0;    // 0 表示使用全局 group_context_max_chars
@@ -167,6 +170,7 @@ struct IntentRouterConfig {
 };
 
 struct AppConfig {
+    bool report_usage = false;
     IntentRouterConfig intent_router;
     FeatureConfig features;
     OnebotConfig onebot;

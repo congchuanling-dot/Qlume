@@ -18,6 +18,51 @@
 namespace {
 using namespace qlume;
 
+void test_calendar() {
+    const auto now = *parse_local_time("2028-01-31 10:30");
+    assert(simple_greeting("你好！") && !simple_greeting("你好，查一下天气"));
+    auto daily = calendar_request("每天早上八点提醒我喝水", now);
+    assert(daily && daily->text == "喝水" && daily->rule.period == 86400);
+    assert(format_local_time(daily->due) == "2028-02-01 08:00:00");
+    auto monthly = calendar_request("每个月31号9:30提醒我交费", now);
+    assert(monthly && format_local_time(monthly->due) == "2028-02-29 09:30:00");
+    assert(format_local_time(next_occurrence(*monthly, monthly->due)) == "2028-03-31 09:30:00");
+    auto weekly = calendar_request("每周五下午3点半提醒我写周报", now);
+    assert(weekly && format_local_time(weekly->due) == "2028-02-04 15:30:00");
+    auto interval = calendar_request("每隔两小时提醒我休息", now);
+    assert(interval && next_occurrence(*interval, now + 36000) == now + 43200);
+    auto rain = calendar_request("明天8点如果上海下雨提醒我带伞", now);
+    assert(rain && rain->rule.mode == "rain" && rain->rule.place == "上海");
+    auto digest = calendar_request("每天22点发群聊日报", now);
+    assert(digest && digest->rule.mode == "digest");
+    for (auto bad : {"每月0号8点提醒我出门", "每天25点提醒我上学", "每0小时提醒我休息",
+                     "不要每天8点提醒我喝水", "明天8点如果下雨提醒我带伞", "每天8点提醒我"})
+        assert(!calendar_request(bad, now));
+    auto event = care_event("明天要去面试，有点紧张", now);
+    assert(event && format_local_time(event->due) == "2028-02-01 19:00:00");
+    assert(!care_event("他说我明天考试", now));
+    ActivityStore db(":memory:");
+    const Scope s{22, 0};
+    assert(db.accept_event(s, -1, now));
+    assert(!db.accept_event(s, -1, now + 1));
+    assert(db.accept_event({22, 9}, -1, now + 1));
+    assert(db.accept_event(s, -1, now + 86401));
+    db.preference(s, "note", "出差中", now + 10);
+    assert(db.relationship(s, now).note == "出差中");
+    assert(db.relationship({22, 9}, now).note.empty());
+    assert(db.relationship(s, now + 10).note.empty());
+    assert(db.participate(17, now, 60, 2));
+    assert(!db.participate(17, now + 59, 60, 2));
+    assert(db.participate(17, now + 60, 60, 2));
+    assert(!db.participate(17, now + 121, 60, 2));
+    assert(db.participate(17, now + 86400, 60, 2));
+    ModelSample sample;
+    parse_usage(sample, {{"usage", {{"prompt_tokens", 36}, {"completion_tokens", 7}}}});
+    assert(sample.input == 36 && sample.output == 7);
+    parse_usage(sample, {{"usage", {{"prompt_tokens", -1}, {"completion_tokens", 4}}}});
+    assert(sample.input == 36 && sample.output == 7);
+}
+
 void test_intent() {
     assert(intervention(" 停止生成！") == Intervention::kStop);
     assert(intervention("如何停止生成？") == Intervention::kNone);
@@ -376,12 +421,23 @@ void test_persistence() {
         assert(db.claim(130)->id == due);
         db.finish(due, true);
         assert(!db.claim(200) && db.pending(s).empty());
+        assert(db.schedule(s, now_epoch_seconds() - 90000, "周期", "", {"plain", "", 86400}));
+        assert(db.claim(now_epoch_seconds())->text == "周期");
+        assert(db.accept_event(s, 123, now_epoch_seconds()));
+    }
+    {
+        ActivityStore db(dir + "/qlume.db");
+        assert(!db.accept_event(s, 123, now_epoch_seconds()));
+        const auto next = db.pending(s);
+        assert(next.size() == 1 && next.front().text == "周期");
+        assert(next.front().due > now_epoch_seconds() && !db.claim(now_epoch_seconds()));
     }
     std::filesystem::remove_all(dir);
 }
 }  // namespace
 
 int main() {
+    test_calendar();
     test_intent();
     test_voice_mode();
     test_agent();

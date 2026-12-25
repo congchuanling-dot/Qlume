@@ -20,11 +20,13 @@ struct IntentInput {
     int recent_images = 0;
     bool quoted = false, audio = false, awaiting = false;
     std::string previous_type, active;
+    bool quick_chat = false;
 };
 
 struct IntentResult {
     IntentPlan plan;
     std::string status = "off";
+    std::string draft;
     bool valid() const { return status == "ok"; }
 };
 

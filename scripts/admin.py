@@ -13,9 +13,30 @@ import webbrowser
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-SWITCHES = {"intent", "embedding", "guest_tools", "tools", "fast", "mcp", "media", "reminders"}
+SWITCHES = {"intent", "embedding", "guest_tools", "tools", "fast", "mcp", "media", "reminders", "care", "participate"}
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
+
+
+def evaluation():
+    path = ROOT / "build/intent-eval.json"
+    if not path.is_file():
+        return None
+    try:
+        report = json.loads(path.read_text(encoding="utf8"))
+        groups = {}
+        for row in report:
+            name = row["expected"].get("category", "其他")
+            stats = groups.setdefault(name, {"count": 0, "correct": 0, "times": []})
+            stats["count"] += 1
+            stats["correct"] += not row["errors"]
+            stats["times"].append(int(row["actual"]["ms"]))
+        for stats in groups.values():
+            values = sorted(stats.pop("times"))
+            stats["p95"] = values[(len(values)*95-1)//100]
+        return {"created": int(path.stat().st_mtime), "groups": groups}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def snapshot(db, config):
@@ -34,9 +55,29 @@ def snapshot(db, config):
                           "(SELECT id FROM turn_traces ORDER BY id DESC LIMIT 200)"):
             if extra["turn_id"] in decisions:
                 decisions[extra["turn_id"]].update(extra)
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    delivered = {}
+    if "deliveries" in tables:
+        delivered = dict(db.execute("SELECT turn_id,first_delivery FROM deliveries "
+                                    "ORDER BY turn_id DESC LIMIT 200"))
+    usage = []
+    prices = config.get("prices_per_million_cny", {})
+    if "model_usage" in tables:
+        usage = rows("SELECT * FROM model_usage WHERE day>=date('now','localtime','-29 days') "
+                     "ORDER BY day DESC, calls DESC")
+        for r in usage:
+            price = prices.get(r["model"]) if isinstance(prices, dict) else None
+            r["cost"] = None
+            if (isinstance(price, list) and len(price) == 2 and r["measured"] and
+                    all(type(v) in (int, float) and 0 <= v <= 1000000 for v in price)):
+                r["cost"] = (r["input_tokens"] * price[0] + r["output_tokens"] * price[1]) / 1e6
+    fields = {r[1] for r in db.execute("PRAGMA table_info(reminders)")}
+    extra = ",mode,place,period,last_result" if "last_result" in fields else ""
     for trace in traces:
         trace["tools"] = json.loads(trace["tools"])
         trace["decision"] = decisions.get(trace["id"])
+        trace["first_delivery"] = delivered.get(
+            trace["id"], (trace["decision"] or {}).get("first_delivery", -1))
     f = config.get("features", {})
     media = f.get("media", {})
     models = {"main": config["ai"]["model"], "embedding": f.get("embedding", {}).get("model"), "fast": f.get("fast", {}).get("model"),
@@ -63,7 +104,8 @@ def snapshot(db, config):
         "online": bool(health and health["online"] and time.time() - health["updated"] < 15),
         "updated": health["updated"] if health else 0, "traces": traces, "models": models,
         "paused": [r[0] for r in db.execute("SELECT name FROM paused_features") if r[0] in SWITCHES],
-        "tasks": rows("SELECT id,user_id,group_id,due,content,state FROM reminders "
+        "usage": usage, "evaluation": evaluation(),
+        "tasks": rows(f"SELECT id,user_id,group_id,due,content,state{extra} FROM reminders "
                       "ORDER BY state='pending' DESC, CASE WHEN state='pending' THEN due ELSE -due END LIMIT 100"),
         "memory": db.execute("SELECT count(*) FROM memory_facts").fetchone()[0],
         "pending": db.execute("SELECT count(*) FROM reminders WHERE state='pending'").fetchone()[0],
@@ -83,6 +125,25 @@ def change(db, body):
     key = body.get("id")
     if type(key) is not int or not 0 < key < 2**63:
         return False
+    if action in ("edit_fact", "delete_fact"):
+        scope, uid, old = body.get("scope"), body.get("user_id"), body.get("original")
+        if type(uid) is not int or not 0 < uid < 2**63 or not isinstance(scope, str) or not isinstance(old, str):
+            return False
+        where = " WHERE id=? AND user_id=? AND scope=? AND content=?"
+        params = (key, uid, scope, old)
+        if action == "edit_fact":
+            text = body.get("content")
+            if not isinstance(text, str) or not text.strip() or len(text.encode()) > 1500 or "\0" in text:
+                return False
+            changed = db.execute("UPDATE memory_facts SET content=?,category='manual',"
+                                 "importance=1,keywords_json='[]',updated_at=?"+where,
+                                 (text.strip(), int(time.time()), *params))
+        else:
+            changed = db.execute("DELETE FROM memory_facts"+where, params)
+        if changed.rowcount != 1:
+            return False
+        db.execute("UPDATE memory_revision SET version=version+1 WHERE id=1")
+        return True
     if action == "flag_intent" and type(body.get("flagged")) is bool:
         return db.execute("UPDATE intent_traces SET flagged=? WHERE turn_id=?",
                           (int(body["flagged"]), key)).rowcount == 1
@@ -121,17 +182,25 @@ class Handler(BaseHTTPRequestHandler):
         expected = "Bearer " + self.server.token
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode()):
             return self.reply(401, {})
-        if self.path != ("/api/change" if write else "/api/state"):
+        facts = not write and self.path.startswith("/api/facts?")
+        if not facts and self.path != ("/api/change" if write else "/api/state"):
             return self.reply(404, {})
         try:
             with closing(sqlite3.connect(self.server.db_uri, uri=True, timeout=2)) as db, db:
                 db.row_factory = sqlite3.Row
-                if not write:
+                if facts:
+                    offset = int(self.path.split("?", 1)[1])
+                    if not 0 <= offset <= 10000000:
+                        return self.reply(400, {})
+                    result = [dict(r) for r in db.execute(
+                        "SELECT id,user_id,scope,category,content,updated_at FROM memory_facts "
+                        "ORDER BY id DESC LIMIT 51 OFFSET ?", (offset,))]
+                elif not write:
                     db.execute("BEGIN")
                     result = snapshot(db, self.server.config)
                 else:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if self.headers.get_content_type() != "application/json" or not 0 < length <= 2048:
+                    if self.headers.get_content_type() != "application/json" or not 0 < length <= 24576:
                         return self.reply(400, {})
                     data = json.loads(self.rfile.read(length))
                     if not isinstance(data, dict) or not change(db, data):

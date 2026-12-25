@@ -30,11 +30,11 @@ SnowLuma（OneBot v11 WS 服务端，ws://127.0.0.1:3001/，role=Universal）
    │ 事件 JSON（post_type=message / meta_event 等）
    ▼
 OnebotClient（WS 收事件，WinHTTP）
-   │ 回调原始 JSON 字符串
+   │ 回执就地处理，其他 JSON 进入有界队列，单独事件线程按顺序消费
    ▼
 parse_message_event → IncomingMessage（含消息段）
    │
-   ├─ 群消息 → GroupStore.append（SQLite data/qlume.db 全量持久化）
+   ├─ ActivityStore 去重 → 群消息 → GroupStore.append（SQLite data/qlume.db 全量持久化）
    ▼
 BotEngine（触发判定 → 自适应续接等待 → 投递 Worker 池）
    ▼
@@ -67,7 +67,7 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | reminders | `core/reminders.hpp/.cpp` | LLM 提醒工具、原文和时间校验、改期及投递文案 | activity, agent |
 | 本机向量 | `scripts/local_embedding.py` | 由 net/extensions 传入 JSON，按批在本机运行中文 ONNX 模型 | 可选 Python、NumPy、ONNX Runtime、tokenizers |
 | 意图评测 | `tests/eval_intent.py` 和 `tests/intent_cases.json` | 合成用例，只有显式 --live 发起模型请求 | test_intent_router |
-| activity | `core/activity.hpp/.cpp` | SQLite 性能追踪、定时任务、暂停项 | SQLite |
+| activity | `core/activity.hpp/.cpp` | SQLite 性能和用量、去重、关系、定时任务及暂停项 | SQLite |
 | extensions | `net/extensions.hpp/.cpp` | WinHTTP 语音、图片、向量和 MCP 协议适配 | agent, util |
 | 管理台 | `scripts/admin.py`、`web/` | 回环端口鉴权、查看状态和受限管理 | Python 标准库、SQLite |
 | 豆包语音 | `scripts/volc_voice.py` | 通过匿名管道接收音频或文本，处理 ASR 和 TTS 协议 | Python、websockets、FFmpeg |
@@ -82,7 +82,8 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 
 | 线程 | 职责 | 硬性约束 |
 |---|---|---|
-| WS 接收线程 | 收事件 → 解析 → 群消息写 SQLite → `bot.on_message` | **禁止做网络调用**，只做本地入库与写防抖缓冲 |
+| WS 接收线程 | 收回执并投递有界事件队列 | 禁止等待模型或 SQLite |
+| 事件消费线程 | 解析、按会话去重、写群历史、调用 BotEngine | 维持到达顺序，不发网络请求 |
 | 调度线程 | 按到期时间/自适应等待判断触发条目，投递 Worker | 持锁时**禁止调用外部代码** |
 | Worker 池（默认 2 线程） | 执行阻塞网络调用（AI/历史回填/成员查询/图片下载）+ 上下文拼装 + 记忆处理 | 同一会话串行（群内按群号和发送者区分）（`busy_` 集合保证） |
 | 对话控制线程 | 仅在旧回答尚未完成时判断停止、改问或补充 | 推理期间释放调度锁，按取消标记和消息版本复核。写工具开始后禁止重跑原请求 |
@@ -91,6 +92,8 @@ BotEngine::split_reply 分片 → OnebotClient.send_*_msg 发回
 | 发送 | Worker 线程调 `send_*_msg`（带 echo 等待回执） | 分片串行确认发送；`send_raw` 内部加锁 |
 
 ---
+
+阶段十四至十九沿用现有模块。activity 管理事件、计量、关系和任务，reminders 解析日历，runtime 负责对话偏好、可选群参与及后台投递。慢速日报和天气查询共用一个异步槽位。管理台修改事实时须递增 memory_revision，机器人在读取事实及提交巩固前核对版本。详见 docs/operations.md。
 
 ## 2. 代码开发规范与约束
 
@@ -175,6 +178,7 @@ cmake --build --preset win64
 .\build\test_features.exe
 .\build\test_intent_router.exe
 python -X utf8 tests/test_pipeline.py
+python -X utf8 tests/test_upgrades.py
 ```
 
 - **改完任何代码必须重编译并跑全部测试**；测试通过前不得声称完成。
